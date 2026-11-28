@@ -86,6 +86,13 @@ class Frontend : public ViFrontendInterface {
   /// Configure before starting image/backend workers.
   void configureTemporalTracking(const FrontendParameters& parameters);
 
+  /// Feed the latest 3D landmark estimates of a processed frame's tracks to the LK
+  /// prediction (VINS-Fusion predictPtsInNextFrame()). Thread-safe.
+  void updateTrackPoints(const MultiFrame& frame);
+
+  /// True if cam1 is LK-tracked from cam0 and inherits its track IDs (VINS stereo).
+  bool stereoTracking(const MultiFrame& frame) const;
+
   /**
    * @brief Matching as well as initialization of landmarks and state.
    * @warning This method is not threadsafe.
@@ -568,6 +575,12 @@ private:
 
   FrontendParameters temporalParameters_{};
   std::vector<std::unique_ptr<TemporalFeatureTracker>> temporalTrackers_;
+
+  /// Camera-aware BRISK setup for one camera. Caller holds featureDetectorMutexes_[cameraIndex].
+  void prepareExtractor(size_t cameraIndex, const std::shared_ptr<okvis::MultiFrame>& frameOut,
+                        const okvis::kinematics::Transformation& T_WC);
+  /// Distribute track-ID -> world point estimates to all per-camera trackers.
+  void submitTrackPoints(const std::map<uint64_t, Eigen::Vector3d>& points);
 
   template<class CAMERA_GEOMETRY>
   int matchTemporalTracks(Estimator& estimator, const ViParameters& params,

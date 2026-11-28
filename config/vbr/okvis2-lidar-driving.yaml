@@ -88,7 +88,7 @@ estimator_parameters:
   num_imu_frames: 3
   do_loop_closures: true
   do_final_ba: true
-  enforce_realtime: false
+  enforce_realtime: true
   realtime_min_iterations: 3
   realtime_max_iterations: 10
   realtime_time_limit: 0.035
@@ -97,4 +97,4 @@ estimator_parameters:
   full_graph_num_threads: 3
   p_dbow: 0.55
   drift_percentage_heuristic: 10.0
-output_parameters: {display_topview: true, display_matches: true, display_overhead: false, enable_submapping: true}
+output_parameters: {display_topview: true, display_matches: true, display_overhead: false, display_temporal_matches: false, enable_submapping: true}

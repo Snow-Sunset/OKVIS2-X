@@ -62,6 +62,13 @@ int main(int argc, char **argv) {
 
   // ros2 setup
   rclcpp::init(argc, argv);
+  // Ensure every ROS 2 entity (node, publishers, subscriptions, global PCD sidecar)
+  // is destroyed before rclcpp::shutdown() tears down the RMW/DDS context.
+  struct Ros2ShutdownGuard {
+    ~Ros2ShutdownGuard() {
+      if (rclcpp::ok()) rclcpp::shutdown();
+    }
+  } ros2ShutdownGuard;
 
   // set up the node
   std::shared_ptr<rclcpp::Node> node = rclcpp::Node::make_shared("okvis_node_realsense");
@@ -358,6 +365,7 @@ int main(int argc, char **argv) {
     // require a special termination handler to properly close
     shtdown = false;
     signal(SIGINT, [](int) { shtdown = true; });
+    signal(SIGTERM, [](int) { shtdown = true; });
 
     // Setup Serivce for proper shutdown including post-processing steps
     auto service = node->create_service<std_srvs::srv::SetBool>(
@@ -462,7 +470,6 @@ int main(int argc, char **argv) {
     #endif
     std::cerr << e.what() << std::endl;
     stopPublishers();
-    rclcpp::shutdown();
     return EXIT_FAILURE;
   }
   catch (...)
@@ -472,12 +479,10 @@ int main(int argc, char **argv) {
       if (subscriber) subscriber->shutdown();
     #endif
     stopPublishers();
-    rclcpp::shutdown();
     std::cerr << "Unknown exception" << std::endl;
     return EXIT_FAILURE;
   }
 
   stopPublishers();
-  rclcpp::shutdown();
   return EXIT_SUCCESS;
 }

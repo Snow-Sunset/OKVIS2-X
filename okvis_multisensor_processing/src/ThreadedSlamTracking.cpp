@@ -196,8 +196,10 @@ bool ThreadedSlam::processTrackingFrame() {
       frontend_.detectAndDescribe(im, frame, prediction.T_WS * (*cameras.T_SC(im)), nullptr);
     }
   };
+  const bool stereoTracked = frontend_.stereoTracking(*frame);
   std::vector<std::thread> detectionThreads;
   for (size_t im = 1; im < frame->numFrames(); ++im) {
+    if (stereoTracked && im == 1) continue; // Handled in parallel inside detectAndDescribe(0).
     if (parameters_.frontend.parallelise_detection) detectionThreads.emplace_back(detect, im);
     else detect(im);
   }
@@ -205,6 +207,8 @@ bool ThreadedSlam::processTrackingFrame() {
   for (auto& thread : detectionThreads) thread.join();
 
   auto result = trackingFrontend_->track(frame, snapshot, imu);
+  // Inlier map bindings of this frame seed the next image's LK prediction (VINS).
+  if (result.valid) frontend_.updateTrackPoints(*frame);
   trackingFrames_.fetch_add(1);
   if (!result.valid) trackingLostFrames_.fetch_add(1);
   if (result.valid && frontendStateCallback_)

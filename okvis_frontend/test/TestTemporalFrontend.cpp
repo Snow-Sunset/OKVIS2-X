@@ -49,11 +49,28 @@ cv::Mat texture(cv::Size size) {
   return image;
 }
 
-cv::Mat translated(const cv::Mat& image) {
+cv::Mat translated(const cv::Mat& image, double dx = 3.0, double dy = -2.0) {
   cv::Mat result;
-  const cv::Mat transform = (cv::Mat_<double>(2, 3) << 1, 0, 3, 0, 1, -2);
+  const cv::Mat transform = (cv::Mat_<double>(2, 3) << 1, 0, dx, 0, 1, dy);
   cv::warpAffine(image, result, transform, image.size());
   return result;
+}
+
+okvis::cameras::NCameraSystem stereoCameraSystem() {
+  okvis::cameras::NCameraSystem cameras;
+  auto left = Camera::createTestObject();
+  auto right = Camera::createTestObject();
+  left->initialiseCameraAwarenessMaps();
+  right->initialiseCameraAwarenessMaps();
+  okvis::cameras::NCameraSystem::CameraType type;
+  type.isColour = false;
+  cameras.addCamera(std::make_shared<const okvis::kinematics::Transformation>(
+      okvis::kinematics::Transformation::Identity()), left,
+      okvis::cameras::NCameraSystem::RadialTangential, false, type);
+  cameras.addCamera(std::make_shared<const okvis::kinematics::Transformation>(
+      Eigen::Vector3d(0.12, 0.0, 0.0), Eigen::Quaterniond::Identity()), right,
+      okvis::cameras::NCameraSystem::RadialTangential, true, type);
+  return cameras;
 }
 
 void imageTrackingChecks(const okvis::cameras::NCameraSystem& cameras, const std::string& resources) {
@@ -228,6 +245,134 @@ void geometryChecks(const okvis::cameras::NCameraSystem& cameras, const std::str
   }
   check(linked >= 30, "Backend mature track association depended on BRISK descriptors");
 }
+
+void vinsPredictionAndStereoChecks(const std::string& resources) {
+  // 1. Predicted initial flow (1-level LK) recovers large shifts; bad predictions fall back to 3-level.
+  const auto monoCameras = cameraSystem();
+  auto params = parameters(monoCameras);
+  check(params.frontend.track_max_fb_error == 0.5 && params.frontend.track_use_prediction
+        && params.frontend.use_stereo_tracking, "VINS-aligned frontend defaults were not active");
+  okvis::TemporalFeatureTracker tracker(params.frontend);
+  const auto image = texture(cv::Size(640, 480));
+  check(tracker.propose(image, okvis::Time(1.0)).empty(), "First image had tracks");
+  std::vector<cv::Point2f> corners;
+  cv::goodFeaturesToTrack(image, corners, 80, .01, 25);
+  std::vector<cv::KeyPoint> keys;
+  for (const auto& point : corners)
+    if (point.x > 60 && point.x < 500 && point.y > 40 && point.y < 360)
+      keys.emplace_back(point, 12.f);
+  const auto first = tracker.commit(image, okvis::Time(1.0), keys);
+  std::map<uint64_t, Eigen::Vector3d> points;
+  for (size_t i = 0; i < first.size(); ++i)
+    points.emplace(first[i].id, Eigen::Vector3d(keys[i].pt.x, keys[i].pt.y, 1.0));
+  tracker.setTrackPoints(points);
+  check(tracker.numTrackPoints() == first.size(), "Track 3D prediction points were not registered");
+
+  const cv::Mat largeShift = translated(image, 28.0, -14.0);
+  const auto accuratePredictor = [](const Eigen::Vector3d& p, cv::Point2f* pixel) {
+    *pixel = cv::Point2f(float(p.x() + 27.5), float(p.y() - 13.5));
+    return true;
+  };
+  const auto predictedTracked = tracker.propose(largeShift, okvis::Time(1.05), accuratePredictor);
+  check(predictedTracked.size() >= keys.size() * .8,
+        "Predicted 1-level LK failed under large inter-frame motion");
+  for (const auto& key : predictedTracked)
+    check(cv::norm(key.pt - keys.at(key.class_id).pt - cv::Point2f(28.f, -14.f)) < .2,
+          "Predicted LK returned an inaccurate correspondence");
+
+  // Bad prediction (<10 inliers at 1 level) must fall back to 3-level LK for small motion.
+  // Point all predictions at a textureless patch so 1-level predicted LK fails cleanly.
+  cv::Mat smallShift = translated(image, 3.0, -2.0);
+  smallShift(cv::Rect(540, 380, 90, 90)).setTo(cv::Scalar(128));
+  const auto badPredictor = [](const Eigen::Vector3d&, cv::Point2f* pixel) {
+    *pixel = cv::Point2f(585.f, 425.f);
+    return true;
+  };
+  const auto fallbackTracked = tracker.propose(smallShift, okvis::Time(1.05), badPredictor);
+  if (fallbackTracked.size() < keys.size() * .8)
+    throw std::runtime_error("3-level LK fallback failed after an inaccurate prediction: "
+        + std::to_string(fallbackTracked.size()) + "/" + std::to_string(keys.size()));
+
+  // 2. VINS-style stereo LK: cam1 inherits cam0 track IDs and matchStereo uses shared track IDs.
+  // Exercise parallelised cam0 describe + cam0->cam1 stereo LK/describe as used in production.
+  const auto stereoCameras = stereoCameraSystem();
+  auto stereoParams = parameters(stereoCameras);
+  stereoParams.frontend.parallelise_detection = true;
+  okvis::Frontend frontend(2, resources);
+  frontend.configureTemporalTracking(stereoParams.frontend);
+  frontend.setBriskDetectionMaximumKeypoints(150);
+  frontend.setBriskDetectionThreshold(20);
+  frontend.setBriskDetectionAbsoluteThreshold(30);
+  const auto geometry = stereoCameras.cameraGeometry(0);
+  const cv::Mat leftImage = texture(cv::Size(geometry->imageWidth(), geometry->imageHeight()));
+  const cv::Mat rightImage = translated(leftImage, -8.0, 0.0);
+  auto stereoFrame = std::make_shared<okvis::MultiFrame>(stereoCameras, okvis::Time(5.0), 1);
+  stereoFrame->setImage(0, leftImage);
+  stereoFrame->setImage(1, rightImage);
+  check(frontend.stereoTracking(*stereoFrame), "Stereo LK tracking was not enabled for overlapping pair");
+  frontend.detectAndDescribe(1, stereoFrame, okvis::kinematics::Transformation::Identity(), nullptr);
+  check(stereoFrame->numKeypoints(1) == 0, "cam1 ran independent detection despite stereo LK");
+  frontend.detectAndDescribe(0, stereoFrame, okvis::kinematics::Transformation::Identity(), nullptr);
+  check(stereoFrame->numKeypoints(0) >= 20 && stereoFrame->numKeypoints(1) >= stereoFrame->numKeypoints(0) / 2,
+        "Stereo LK failed to track cam0 keypoints into cam1");
+  std::map<uint64_t, cv::Point2f> leftTracks;
+  for (size_t k = 0; k < stereoFrame->numKeypoints(0); ++k) {
+    cv::KeyPoint key; stereoFrame->getCvKeypoint(0, k, key);
+    leftTracks.emplace(stereoFrame->featureTrack(0, k).id, key.pt);
+  }
+  for (size_t k = 0; k < stereoFrame->numKeypoints(1); ++k) {
+    const auto track = stereoFrame->featureTrack(1, k);
+    cv::KeyPoint key; stereoFrame->getCvKeypoint(1, k, key);
+    check(track.id && leftTracks.count(track.id) && track.length == 1,
+          "cam1 did not inherit cam0 track identity and length");
+    check(cv::norm(key.pt - (leftTracks.at(track.id) + cv::Point2f(-8.f, 0.f))) < .3,
+          "Stereo LK produced an inaccurate right-camera correspondence");
+  }
+
+  // Verify matchStereo triangulates cam0/cam1 via shared track IDs even with zeroed descriptors.
+  okvis::ViSlamBackend backend;
+  backend.addCamera(stereoParams.camera);
+  backend.addCamera(stereoParams.camera);
+  backend.addImu(stereoParams.imu);
+  auto geomStereo = std::make_shared<okvis::MultiFrame>(stereoCameras, okvis::Time(6.0), 10);
+  geomStereo->setImage(0, cv::Mat::zeros(geometry->imageHeight(), geometry->imageWidth(), CV_8UC1));
+  geomStereo->setImage(1, cv::Mat::zeros(geometry->imageHeight(), geometry->imageWidth(), CV_8UC1));
+  std::vector<cv::KeyPoint> k0, k1;
+  const auto T_C1C0 = (*stereoCameras.T_SC(1)).inverse() * (*stereoCameras.T_SC(0));
+  for (int i = 0; i < 36; ++i) {
+    Eigen::Vector3d p0((i % 6 - 2.5) * .35, (i / 6 - 2.5) * .35, 3.0 + (i % 4) * .2);
+    Eigen::Vector3d p1 = T_C1C0 * p0;
+    Eigen::Vector2d u0, u1;
+    check(stereoCameras.cameraGeometry(0)->project(p0, &u0) == okvis::cameras::ProjectionStatus::Successful
+          && stereoCameras.cameraGeometry(1)->project(p1, &u1) == okvis::cameras::ProjectionStatus::Successful,
+          "Stereo fixture point outside camera");
+    k0.emplace_back(float(u0.x()), float(u0.y()), 12.f);
+    k1.emplace_back(float(u1.x()), float(u1.y()), 12.f);
+  }
+  geomStereo->resetKeypoints(0, k0);
+  geomStereo->resetKeypoints(1, k1);
+  // Deliberately mismatch descriptors between cam0 and cam1 so BRISK matching cannot succeed.
+  geomStereo->resetDescriptors(0, cv::Mat(int(k0.size()), 48, CV_8UC1, cv::Scalar(0)));
+  geomStereo->resetDescriptors(1, cv::Mat(int(k1.size()), 48, CV_8UC1, cv::Scalar(255)));
+  geomStereo->computeBackProjections(0);
+  geomStereo->computeBackProjections(1);
+  for (size_t i = 0; i < k0.size(); ++i) {
+    geomStereo->setFeatureTrack(0, i, okvis::FeatureTrack{500 + i, 1});
+    geomStereo->setFeatureTrack(1, i, okvis::FeatureTrack{500 + i, 1});
+  }
+  check(backend.addStates(geomStereo, {}, true), "Cannot add stereo keyframe state");
+  backend.setPose(okvis::StateId(geomStereo->id()), okvis::kinematics::Transformation::Identity());
+  bool asKeyframe = true;
+  check(frontend.dataAssociationAndInitialization(backend, stereoParams, geomStereo, false, &asKeyframe),
+        "Stereo keyframe association failed");
+  size_t stereoMapped = 0;
+  for (size_t i = 0; i < k0.size(); ++i) {
+    const uint64_t lm0 = geomStereo->landmarkId(0, i);
+    const uint64_t lm1 = geomStereo->landmarkId(1, i);
+    if (lm0 && lm0 == lm1) ++stereoMapped;
+  }
+  check(stereoMapped >= 30, "Stereo LK matchStereo failed to triangulate shared-track landmarks");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -236,7 +381,8 @@ int main(int argc, char** argv) {
     const auto cameras = cameraSystem();
     imageTrackingChecks(cameras, argv[1]);
     geometryChecks(cameras, argv[1]);
-    std::cout << "LK, mask, feature lifetime, pre-insertion RANSAC and temporal map initialization passed\n";
+    vinsPredictionAndStereoChecks(argv[1]);
+    std::cout << "LK, mask, feature lifetime, pre-insertion RANSAC, VINS prediction/stereo and temporal map initialization passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

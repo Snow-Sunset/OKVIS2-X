@@ -370,6 +370,20 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                    viParameters_.frontend.track_max_fb_error);
   readPositiveReal("track_max_gap", frontendDefaults.track_max_gap,
                    viParameters_.frontend.track_max_gap);
+  viParameters_.frontend.track_use_prediction = frontendDefaults.track_use_prediction;
+  if (!frontendNode["track_use_prediction"].empty()) {
+    const auto node = frontendNode["track_use_prediction"];
+    OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                      "track_use_prediction must be a boolean")
+    parseEntry(frontendNode, "track_use_prediction", viParameters_.frontend.track_use_prediction);
+  }
+  viParameters_.frontend.use_stereo_tracking = frontendDefaults.use_stereo_tracking;
+  if (!frontendNode["use_stereo_tracking"].empty()) {
+    const auto node = frontendNode["use_stereo_tracking"];
+    OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                      "use_stereo_tracking must be a boolean")
+    parseEntry(frontendNode, "use_stereo_tracking", viParameters_.frontend.use_stereo_tracking);
+  }
 
   // Parameters regarding the estimator.
   const auto estimatorNode = file["estimator_parameters"];
@@ -418,14 +432,26 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.estimator.drift_percentage_heuristic);
 
   // Some options for how and what to output.
-  parseEntry(file["output_parameters"], "display_topview",
+  const auto outputNode = file["output_parameters"];
+  parseEntry(outputNode, "display_topview",
              viParameters_.output.display_topview);
-  parseEntry(file["output_parameters"], "display_matches",
+  parseEntry(outputNode, "display_matches",
              viParameters_.output.display_matches);
-  parseEntry(file["output_parameters"], "display_overhead",
+  parseEntry(outputNode, "display_overhead",
              viParameters_.output.display_overhead);
-  parseEntry(file["output_parameters"], "enable_submapping",
+  parseEntry(outputNode, "enable_submapping",
              viParameters_.output.enable_submapping);
+  const OutputParameters outputDefaults{};
+  viParameters_.output.display_temporal_matches = outputDefaults.display_temporal_matches;
+  if (!outputNode["display_temporal_matches"].empty()) {
+    const auto node = outputNode["display_temporal_matches"];
+    OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                      "output_parameters: display_temporal_matches must be a boolean")
+    parseEntry(outputNode, "display_temporal_matches",
+               viParameters_.output.display_temporal_matches);
+  }
+  viParameters_.frontend.display_temporal_matches =
+      viParameters_.output.display_temporal_matches;
 
   // GPS Parameters
   if(file["gps_parameters"].isMap()){

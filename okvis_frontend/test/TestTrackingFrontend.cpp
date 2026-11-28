@@ -382,6 +382,22 @@ void temporalAssociationChecks(const cameras::NCameraSystem& cameras) {
         "Delayed authoritative graph binding did not replace the old landmark ID");
 }
 
+void recoveryChecks(const cameras::NCameraSystem& cameras) {
+  auto params = parameters(cameras);
+  params.imu.use = false;
+  TrackingFrontend tracker(params);
+  auto feedback = snapshot(cameras, 1, stateAt(10.0));
+  // Large pose shift (~45-55 px reprojection error > 30 px default radius) under 0.35 s lag.
+  const kinematics::Transformation shifted(Eigen::Vector3d(0.38, -0.14, 0.04),
+      Eigen::Quaterniond(Eigen::AngleAxisd(0.03, Eigen::Vector3d::UnitY())));
+  auto query = frame(*feedback, 10.35, 2, shifted);
+  const auto recovered = tracker.track(query, feedback, {});
+  check(recovered.valid && recovered.inliers >= 30
+        && (recovered.state.T_WS.r() - shifted.r()).norm() < 0.02
+        && Eigen::AngleAxisd(recovered.state.T_WS.q().inverse() * shifted.q()).angle() < 0.02,
+        "Adaptive search radius + GP3P recovery failed under large feedback lag drift");
+}
+
 void run() {
   using RadTan = cameras::PinholeCamera<cameras::RadialTangentialDistortion>;
   using Equidistant = cameras::PinholeCamera<cameras::EquidistantDistortion>;
@@ -393,6 +409,7 @@ void run() {
   inactiveCameraCoverageChecks(cameras);
   geometricChecks(cameras);
   temporalAssociationChecks(cameras);
+  recoveryChecks(cameras);
   temporalAssociationChecks(cameraSystem(Equidistant::createTestObject(), cameras::NCameraSystem::Equidistant));
   temporalAssociationChecks(cameraSystem(RadTan8::createTestObject(), cameras::NCameraSystem::RadialTangential8));
   temporalAssociationChecks(cameraSystem(cameras::EucmCamera::createTestObject(), cameras::NCameraSystem::NoDistortion));

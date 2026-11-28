@@ -85,6 +85,7 @@ class TrackingFrontend {
   Time lastTrackedTime_;
   bool haveAcceptedKeyframe_ = false;
   bool haveTrackedFrame_ = false;
+  bool lastTrackValid_ = true;
   std::map<uint64_t, LandmarkId> trackLandmarks_; ///< Bounded by current image tracks.
 };
 

@@ -2,18 +2,23 @@
 
 前端默认按以下流程处理图像，普通同步路径和独立跟踪路径使用相同的轨迹身份。
 
-1. `detectAndDescribe()`：先用金字塔 LK 跟踪上一张已处理图像的特征，检查前后向误差和
-   边界；优先保留长轨迹，在圆形 mask 外补充 BRISK 点，最后为保留点和新点计算 BRISK
-   描述子。每个观测保存独立于地图点的 `FeatureTrack{id, length}`，新轨迹长度为 1。
-2. `matchToMap()`：成熟轨迹通过历史观测中的轨迹 ID 直接连接已经初始化的地图点，
-   检查重投影，并进入原有鲁棒位姿优化。长度在 2 到 `track_min_length - 1` 之间的
-   连续轨迹是 reservation，不参加地图描述子匹配。新检测点和未成功直连的成熟轨迹
+1. `detectAndDescribe()`：按 VINS-Fusion 策略做金字塔 LK 跟踪——已有 3D 估计的活跃轨迹用
+   IMU 预测位姿投影作为初值，先跑 1 层 LK（`OPTFLOW_USE_INITIAL_FLOW`），成功点数不足 10
+   时自动退回 3 层无初值 LK；随后从上一帧位置反向 1 层 LK 检查（默认 0.5 px）并按 1 px
+   边界过滤。优先保留长轨迹，在圆形 mask 外补充 BRISK 点，最后计算 BRISK 描述子。
+   双目启用 `use_stereo_tracking` 时，cam1 不独立检测/维护时序轨迹，而是从 cam0 做左右
+   3 层双向 LK（同样 0.5 px 阈值、1 px 边界）并直接继承 cam0 的 `FeatureTrack{id, length}`。
+2. `matchToMap()`：成熟轨迹通过历史观测中的轨迹 ID（双目跨相机共享同一轨迹 ID）直接连接
+   已经初始化的地图点，检查重投影，并进入原有鲁棒位姿优化。长度在 2 到 `track_min_length - 1`
+   之间的连续轨迹是 reservation，不参加地图描述子匹配。新检测点和未成功直连的成熟轨迹
    保留原有 BRISK 地图恢复。回环地图融合仍使用原有匹配方式。
 3. `matchMotionStereo()`：保留上一后端帧及按重叠率排序的关键帧作为参考；按相同轨迹 ID
    构造 temporal pairs，在相机反投影射线上运行相对位姿/纯旋转 RANSAC。验证通过后才
    使用原有 `triangulateFast()` 三角化，经非平行、正深度、两帧重投影检查，再创建地图点
    和观测。已有未初始化地图点更新前还要验证其全部已有观测。小于 8 对的集合等待更多
-   观测，不绕过几何检查。原有同一时刻多相机 BRISK stereo 匹配保留，并跳过 reservation。
+   观测，不绕过几何检查。`matchStereo()` 在启用 `use_stereo_tracking` 时对 cam0/cam1
+   直接按共享轨迹 ID 配对三角化（替代 BRISK stereo 匹配），其他相机对保留 BRISK stereo，
+   并继续跳过 reservation。
 
 成熟指轨迹长度达到门限；是否已有可靠地图点是另一状态。成熟轨迹可以尚未建图；轨迹
 连续性本身不代表三维几何有效。单目初始化期间，至少 15 个连续跟踪点允许系统继续等待
@@ -28,14 +33,19 @@ frontend_parameters:
   use_temporal_tracking: true
   track_min_length: 3
   track_min_distance: 20.0
-  track_max_fb_error: 1.0
+  track_max_fb_error: 0.5
   track_max_gap: 0.5
+  track_use_prediction: true
+  use_stereo_tracking: true
 ```
 
 `track_min_length` 至少为 2。`track_min_distance` 是圆形 mask 的像素半径；
-`track_max_fb_error` 是 LK 前后向检查的最大像素误差；`track_max_gap` 单位为秒。
-LK 使用 21×21 窗口和最多 3 层金字塔。跟踪输入为 `CV_8UC1` 灰度图。
-`max_num_keypoints` 同时限制保留轨迹和补点后的总点数。
+`track_max_fb_error` 是 LK 前后向检查的最大像素误差（默认 0.5 px，与 VINS-Fusion 一致）；
+`track_max_gap` 单位为秒；`track_use_prediction` 控制是否使用 IMU 预测位姿投影作为
+1 层 LK 初值（失败自动退回 3 层）；`use_stereo_tracking` 控制是否启用 cam0→cam1
+双向 LK 跟踪并让 cam1 继承 cam0 轨迹 ID（设为 `false` 可恢复双目独立跟踪与 BRISK stereo）。
+LK 使用 21×21 窗口，无初值/退回时 3 层金字塔、有预测初值及反向检查时 1 层金字塔，图像边界为 1 px。
+跟踪输入为 `CV_8UC1` 灰度图。`max_num_keypoints` 同时限制保留轨迹和补点后的总点数。
 
 图像尺寸改变、时间不递增或间隔超过 `track_max_gap` 时，跟踪器终止旧轨迹。
 轨迹 ID 单调分配，系统重置也不复用旧 ID。轨迹长度统计该相机成功处理的连续图像，

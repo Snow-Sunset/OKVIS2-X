@@ -18,8 +18,32 @@ int Frontend::matchTemporalTracks(Estimator& estimator, const ViParameters& para
     ranked.emplace_back(score, id);
   }
   std::sort(ranked.rbegin(), ranked.rend());
+
+  // Track IDs are shared between cameras (VINS stereo tracking: cam1 inherits cam0 IDs).
+  // Index every observation of a track so a landmark created in one camera is reused,
+  // instead of duplicated, by the same physical point in the other camera.
+  using TrackIndex = std::map<uint64_t, std::vector<std::pair<size_t, size_t>>>;
+  const auto indexTracks = [](const MultiFrame& frame) {
+    TrackIndex index;
+    for (size_t im = 0; im < frame.numFrames(); ++im)
+      for (size_t k = 0; k < frame.numKeypoints(im); ++k) {
+        const auto track = frame.featureTrack(im, k);
+        if (track.id) index[track.id].emplace_back(im, k);
+      }
+    return index;
+  };
+  const auto trackLandmark = [](const MultiFrame& frame, const TrackIndex& index, uint64_t id) {
+    const auto entries = index.find(id);
+    if (entries == index.end()) return uint64_t(0);
+    for (const auto& entry : entries->second)
+      if (const uint64_t landmark = frame.landmarkId(entry.first, entry.second)) return landmark;
+    return uint64_t(0);
+  };
+  const TrackIndex currentTracks = indexTracks(*current);
+
   for (const auto& candidate : ranked) {
     const auto older = estimator.multiFrame(candidate.second);
+    const TrackIndex olderTracks = indexTracks(*older);
     for (size_t im = 0; im < current->numFrames(); ++im) {
       const auto camera0 = older->geometryAs<CAMERA_GEOMETRY>(im);
       const auto camera1 = current->geometryAs<CAMERA_GEOMETRY>(im);
@@ -35,6 +59,9 @@ int Frontend::matchTemporalTracks(Estimator& estimator, const ViParameters& para
         const auto& pair = pairs[i];
         if (!inliers[i] || current->landmarkId(im, pair.current)) continue;
         uint64_t landmarkId = older->landmarkId(im, pair.previous);
+        const uint64_t trackId = current->featureTrack(im, pair.current).id;
+        if (!landmarkId) landmarkId = trackLandmark(*older, olderTracks, trackId);
+        if (!landmarkId) landmarkId = trackLandmark(*current, currentTracks, trackId);
         if (landmarkId && (!estimator.isLandmarkAdded(LandmarkId(landmarkId))
             || estimator.isLandmarkInitialised(LandmarkId(landmarkId)))) continue;
         Eigen::Vector3d e0, e1;
@@ -78,6 +105,8 @@ int Frontend::matchTemporalTracks(Estimator& estimator, const ViParameters& para
           }
           if (!consistent) continue;
           estimator.setLandmark(LandmarkId(landmarkId), match.hp_W, match.initialisable);
+          if (!older->landmarkId(im, pair.previous))
+            older->setLandmarkId(im, pair.previous, landmarkId, FeatureAssociation::MotionStereo);
         } else {
           landmarkId = estimator.addLandmark(match.hp_W, match.initialisable).value();
           older->setLandmarkId(im, pair.previous, landmarkId, FeatureAssociation::MotionStereo);

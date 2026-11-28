@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include <Eigen/Core>
 #include <okvis/FeatureTrack.hpp>
 #include <okvis/Parameters.hpp>
 #include <okvis/Time.hpp>
 #include <opencv2/features2d.hpp>
+#include <functional>
+#include <map>
 #include <vector>
 
 namespace okvis {
@@ -12,22 +15,60 @@ namespace okvis {
 /// Per-camera image tracking state. No backend graph or mutable MultiFrame is retained.
 /// propose()/commit() bracket descriptor extraction, which may delete/reorder keypoints.
 /// class_id is only a temporary index connecting the surviving keypoints to their tracks.
+///
+/// The LK association follows VINS-Fusion's FeatureTracker::trackImage():
+/// predicted initial flow (1 pyramid level, falling back to 3 levels when fewer than
+/// 10 points survive), reverse flow from the forward result, a round-trip threshold and
+/// a 1-pixel image border.
 class TemporalFeatureTracker {
  public:
+  /// Projects a world point into the current image with the predicted camera pose.
+  using Predictor = std::function<bool(const Eigen::Vector3d& p_W, cv::Point2f* pixel)>;
+
   explicit TemporalFeatureTracker(const FrontendParameters& parameters, size_t cameraIndex = 0)
       : parameters_(parameters), cameraIndex_(cameraIndex) {}
-  std::vector<cv::KeyPoint> propose(const cv::Mat& image, const Time& timestamp);
+  std::vector<cv::KeyPoint> propose(const cv::Mat& image, const Time& timestamp,
+                                    const Predictor& predictor = Predictor());
   std::vector<FeatureTrack> commit(const cv::Mat& image, const Time& timestamp,
                                  const std::vector<cv::KeyPoint>& describedKeypoints);
   void reset();
+
+  /// Latest 3D estimates of live tracks (VINS: Estimator::predictPtsInNextFrame()).
+  /// Entries for tracks that are no longer alive in this camera are ignored.
+  void setTrackPoints(const std::map<uint64_t, Eigen::Vector3d>& points);
+  size_t numTrackPoints() const { return trackPoints_.size(); }
+
+  /// Prebuilt 3-level LK optical-flow pyramid from the latest propose() image (empty before propose or after commit).
+  const std::vector<cv::Mat>& pendingPyramid() const { return pendingPyramid_; }
+  /// Prebuilt 3-level LK optical-flow pyramid from the last committed image.
+  const std::vector<cv::Mat>& previousPyramid() const { return previousPyramid_; }
+  /// Build a 3-level optical-flow pyramid compatible with 21x21 LK tracking.
+  static void buildPyramid(const cv::Mat& image, std::vector<cv::Mat>* pyramid);
+
+  /// Left-to-right LK with right-to-left reverse check (VINS-Fusion stereo tracking).
+  /// Returned keypoints are copies of the left ones at the right-image position, with
+  /// class_id holding the index of the corresponding left keypoint.
+  static std::vector<cv::KeyPoint> trackStereo(const cv::Mat& left, const cv::Mat& right,
+                                               const std::vector<cv::KeyPoint>& leftKeypoints,
+                                               double maxRoundTripError);
+  /// Overload reusing a prebuilt left optical-flow pyramid to avoid rebuilding it.
+  static std::vector<cv::KeyPoint> trackStereo(const std::vector<cv::Mat>& leftPyramid,
+                                               const cv::Size& leftSize,
+                                               const cv::Mat& right,
+                                               const std::vector<cv::KeyPoint>& leftKeypoints,
+                                               double maxRoundTripError);
 
  private:
   FrontendParameters parameters_;
   size_t cameraIndex_;
   cv::Mat previousImage_;
+  std::vector<cv::Mat> previousPyramid_;
+  cv::Mat pendingImage_;
+  std::vector<cv::Mat> pendingPyramid_;
   Time previousTime_;
   std::vector<cv::KeyPoint> previousKeypoints_;
   std::vector<FeatureTrack> previousTracks_;
+  std::map<uint64_t, Eigen::Vector3d> trackPoints_;
 };
 
 }  // namespace okvis

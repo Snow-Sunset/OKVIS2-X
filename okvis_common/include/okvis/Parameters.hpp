@@ -120,8 +120,11 @@ struct FrontendParameters {
   bool use_temporal_tracking = true; ///< LK tracks, reserved young tracks and BRISK map recovery.
   int track_min_length = 3; ///< Consecutive image observations before temporal landmark creation.
   double track_min_distance = 20.0; ///< Circular exclusion radius for tracked features. [pixels]
-  double track_max_fb_error = 1.0; ///< Maximum forward/backward LK round-trip error. [pixels]
+  double track_max_fb_error = 0.5; ///< Maximum forward/backward LK round-trip error (VINS: 0.5). [pixels]
   double track_max_gap = 0.5; ///< Reset image tracks after a larger image interval. [s]
+  bool track_use_prediction = true; ///< VINS-style IMU-predicted 1-level LK initial flow with 3-level fallback.
+  bool use_stereo_tracking = true; ///< VINS-style cam0->cam1 LK; cam1 inherits cam0 track IDs.
+  bool display_temporal_matches = false; ///< Show OpenCV temporal LK match window in a background thread.
   bool independent_tracking = true; ///< Separate online tracking from the sliding-window backend.
   int tracking_max_landmarks = 2000; ///< Maximum landmarks in an immutable tracking map snapshot.
   double tracking_map_radius = 50.0; ///< Tracking map radius around the feedback pose. [m]
@@ -160,6 +163,7 @@ struct OutputParameters {
     bool display_topview; ///< Displays top view (Non-causal part might be slow).
     bool display_matches; ///< Displays debug video and matches. May be slow.
     bool display_overhead; ///< Debug overhead image. Is slow.
+    bool display_temporal_matches = false; ///< Displays OpenCV temporal LK match window (background thread).
     bool enable_submapping; //< Whether or not is submapping enabled
 };
 /**

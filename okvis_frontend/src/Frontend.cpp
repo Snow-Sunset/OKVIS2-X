@@ -20,6 +20,12 @@
 #include "okvis/assert_macros.hpp"
 #include "PlaceRecognitionDb.hpp"
 #include <opencv2/imgcodecs.hpp>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <mutex>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
@@ -191,55 +197,226 @@ bool Frontend::loadComponent(std::string filename,
   return true;
 }
 
-// Detection and descriptor extraction on a per image basis.
-bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::MultiFrame> frameOut,
-                                 const okvis::kinematics::Transformation& T_WC,
-                                 const std::vector<cv::KeyPoint>* keypoints) {
-  OKVIS_ASSERT_TRUE_DBG(Exception, cameraIndex < numCameras_,
-                        "Camera index exceeds number of cameras.")
-  std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[cameraIndex]);
+namespace {
+// Lightweight persistent worker pool eliminating per-frame std::thread creation/destruction.
+// Callers execute task 0 inline while workers execute tasks 1..N-1; concurrent callers wait
+// only on their own stack-local completion counter so frontend and backend never deadlock.
+class FrontendWorkerPool {
+ public:
+  explicit FrontendWorkerPool(size_t workerCount) {
+    workers_.reserve(workerCount);
+    for (size_t i = 0; i < workerCount; ++i) {
+      workers_.emplace_back([this]() { workerLoop(); });
+    }
+  }
 
-  // check there are no keypoints here
-  OKVIS_ASSERT_TRUE(Exception, keypoints == nullptr, "external keypoints currently not supported")
+  ~FrontendWorkerPool() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& worker : workers_) {
+      if (worker.joinable()) worker.join();
+    }
+  }
 
+  template <typename Fn>
+  void runParallel(size_t numTasks, const Fn& fn) {
+    if (numTasks == 0) return;
+    if (numTasks == 1 || workers_.empty()) {
+      for (size_t i = 0; i < numTasks; ++i) fn(i);
+      return;
+    }
+    std::mutex doneMutex;
+    std::condition_variable doneCv;
+    size_t remaining = numTasks - 1;
+    std::exception_ptr firstException;
+    std::mutex excMutex;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (size_t i = 1; i < numTasks; ++i) {
+        tasks_.emplace_back([&, i]() {
+          try {
+            fn(i);
+          } catch (...) {
+            std::lock_guard<std::mutex> elock(excMutex);
+            if (!firstException) firstException = std::current_exception();
+          }
+          {
+            std::lock_guard<std::mutex> dlock(doneMutex);
+            --remaining;
+          }
+          doneCv.notify_one();
+        });
+      }
+    }
+    cv_.notify_all();
+    try {
+      fn(0);
+    } catch (...) {
+      std::lock_guard<std::mutex> elock(excMutex);
+      if (!firstException) firstException = std::current_exception();
+    }
+    {
+      std::unique_lock<std::mutex> dlock(doneMutex);
+      doneCv.wait(dlock, [&]() { return remaining == 0; });
+    }
+    if (firstException) std::rethrow_exception(firstException);
+  }
+
+ private:
+  void workerLoop() {
+    while (true) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&]() { return stop_ || !tasks_.empty(); });
+        if (stop_ && tasks_.empty()) return;
+        task = std::move(tasks_.front());
+        tasks_.pop_front();
+      }
+      task();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> tasks_;
+  bool stop_ = false;
+  std::vector<std::thread> workers_;
+};
+
+// Dedicated 1-worker pool for cam0->cam1 stereo extraction so frontend never contends with backend.
+FrontendWorkerPool& stereoWorkerPool() {
+  static FrontendWorkerPool pool(1);
+  return pool;
+}
+
+// Reusable worker pool for backend multi-threaded descriptor matching.
+FrontendWorkerPool& matchingWorkerPool() {
+  static const size_t hw = std::thread::hardware_concurrency();
+  static FrontendWorkerPool pool(std::max<size_t>(3, std::min<size_t>(7, hw > 1 ? hw - 1 : 3)));
+  return pool;
+}
+
+// VINS-Fusion stereo tracking: cam1 points are LK-tracked from cam0 and share its IDs.
+bool stereoTrackingPair(const FrontendParameters& parameters, const MultiFrame& frame) {
+  if (!parameters.use_temporal_tracking || !parameters.use_stereo_tracking
+      || frame.numFrames() < 2) return false;
+  const auto& cameras = frame.cameraSystem();
+  return cameras.cameraType(0).isUsed && cameras.cameraType(1).isUsed && frame.hasOverlap(0, 1);
+}
+bool stereoTrackingEnabled(const FrontendParameters& parameters, const MultiFrame& frame) {
+  return stereoTrackingPair(parameters, frame) && !frame.image(0).empty() && !frame.image(1).empty();
+}
+}  // namespace
+
+bool Frontend::stereoTracking(const MultiFrame& frame) const {
+  return !temporalTrackers_.empty() && stereoTrackingEnabled(temporalParameters_, frame);
+}
+
+void Frontend::submitTrackPoints(const std::map<uint64_t, Eigen::Vector3d>& points) {
+  if (points.empty()) return;
+  for (size_t im = 0; im < temporalTrackers_.size(); ++im) {
+    std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[im]);
+    temporalTrackers_[im]->setTrackPoints(points);
+  }
+}
+
+void Frontend::updateTrackPoints(const MultiFrame& frame) {
+  if (!temporalParameters_.use_temporal_tracking) return;
+  std::map<uint64_t, Eigen::Vector3d> points;
+  for (size_t im = 0; im < frame.numFrames(); ++im)
+    for (size_t k = 0; k < frame.numKeypoints(im); ++k) {
+      const auto track = frame.featureTrack(im, k);
+      Eigen::Vector4d hp_W;
+      bool initialised = false;
+      if (!track.id || !frame.landmarkId(im, k)
+          || !frame.getLandmark(im, k, hp_W, initialised) || !initialised
+          || !hp_W.allFinite() || std::abs(hp_W[3]) < 1.e-12) continue;
+      points[track.id] = hp_W.head<3>() / hp_W[3];
+    }
+  submitTrackPoints(points);
+}
+
+void Frontend::prepareExtractor(size_t i, const std::shared_ptr<okvis::MultiFrame>& frameOut,
+                                const okvis::kinematics::Transformation& T_WC) {
   // Each extractor belongs to its camera mutex. Initialising other cameras here
   // would race their first parallel extraction (including when camera zero is absent).
-  {
-    const size_t i = cameraIndex;
-    if(!std::static_pointer_cast<cv::BriskDescriptorExtractor>(
-         descriptorExtractors_.at(i))->isCameraAware()) {
-      cv::Mat rays;
-      cv::Mat imageJacobians;
-      bool success = frameOut->geometry(i)->getCameraAwarenessMaps(rays, imageJacobians);
-      OKVIS_ASSERT_TRUE(Exception, success, "camera awareness maps not initialised");
-      if (std::strcmp(frameOut->geometry(i)->type().c_str(), "EUCMCamera") == 0){
-        std::static_pointer_cast<cv::BriskDescriptorExtractor>(descriptorExtractors_.at(i))->setCameraProperties(
-                rays, imageJacobians, float(std::static_pointer_cast<const cameras::EucmCamera>(frameOut->geometry(i))->focalLengthU()));
-      }
-      else{
-        std::static_pointer_cast<cv::BriskDescriptorExtractor>(descriptorExtractors_.at(i))->setCameraProperties(
-                rays, imageJacobians, float(std::static_pointer_cast<const cameras::PinholeCameraBase>(frameOut->geometry(i))->focalLengthU()));
-      }
+  if(!std::static_pointer_cast<cv::BriskDescriptorExtractor>(
+       descriptorExtractors_.at(i))->isCameraAware()) {
+    cv::Mat rays;
+    cv::Mat imageJacobians;
+    bool success = frameOut->geometry(i)->getCameraAwarenessMaps(rays, imageJacobians);
+    OKVIS_ASSERT_TRUE(Exception, success, "camera awareness maps not initialised");
+    if (std::strcmp(frameOut->geometry(i)->type().c_str(), "EUCMCamera") == 0){
+      std::static_pointer_cast<cv::BriskDescriptorExtractor>(descriptorExtractors_.at(i))->setCameraProperties(
+              rays, imageJacobians, float(std::static_pointer_cast<const cameras::EucmCamera>(frameOut->geometry(i))->focalLengthU()));
+    }
+    else{
+      std::static_pointer_cast<cv::BriskDescriptorExtractor>(descriptorExtractors_.at(i))->setCameraProperties(
+              rays, imageJacobians, float(std::static_pointer_cast<const cameras::PinholeCameraBase>(frameOut->geometry(i))->focalLengthU()));
     }
   }
 
   // ExtractionDirection == gravity direction in camera frame
   Eigen::Vector3d g_in_W(0, 0, -1);
   Eigen::Vector3d extractionDir = T_WC.inverse().C() * g_in_W;
-  std::static_pointer_cast<cv::BriskDescriptorExtractor>(descriptorExtractors_[cameraIndex])
+  std::static_pointer_cast<cv::BriskDescriptorExtractor>(descriptorExtractors_[i])
       ->setExtractionDirection(
         cv::Vec3f(float(extractionDir[0]),float(extractionDir[1]),float(extractionDir[2])));
 
-  frameOut->setDetector(cameraIndex, featureDetectors_[cameraIndex]);
-  frameOut->setExtractor(cameraIndex, descriptorExtractors_[cameraIndex]);
+  frameOut->setDetector(i, featureDetectors_[i]);
+  frameOut->setExtractor(i, descriptorExtractors_[i]);
 #ifdef OKVIS_USE_NN
-  frameOut->setNetwork(cameraIndex, networks_[cameraIndex]);
+  frameOut->setNetwork(i, networks_[i]);
 #endif
+}
+
+// Detection and descriptor extraction on a per image basis.
+bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::MultiFrame> frameOut,
+                                 const okvis::kinematics::Transformation& T_WC,
+                                 const std::vector<cv::KeyPoint>* keypoints) {
+  OKVIS_ASSERT_TRUE_DBG(Exception, cameraIndex < numCameras_,
+                        "Camera index exceeds number of cameras.")
+  // check there are no keypoints here
+  OKVIS_ASSERT_TRUE(Exception, keypoints == nullptr, "external keypoints currently not supported")
+
+  // VINS stereo: cam1 has no own detection/temporal tracks; cam0's call fills it.
+  const bool stereo = stereoTracking(*frameOut);
+  if (stereo && cameraIndex == 1) return true;
+
+  std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[cameraIndex]);
+  prepareExtractor(cameraIndex, frameOut, T_WC);
 
   // Preserve long image tracks first, then replenish outside their circular masks.
-  if (temporalParameters_.use_temporal_tracking && !temporalTrackers_.empty()) {
+  const bool useTemporal = temporalParameters_.use_temporal_tracking && !temporalTrackers_.empty();
+  const bool runStereoWithCam0 = useTemporal && stereo && cameraIndex == 0;
+  std::vector<int> candidateOldClassIds;
+  std::vector<cv::KeyPoint> candidateKeys;
+  std::vector<cv::Mat> leftPyramid;
+  if (useTemporal) {
     const auto& image = frameOut->image(cameraIndex);
-    auto tracked = temporalTrackers_[cameraIndex]->propose(image, frameOut->timestamp());
+    // VINS predictPtsInNextFrame(): project the latest 3D estimate of each live track
+    // with the predicted (IMU-propagated) camera pose as the LK initial flow.
+    const auto geometry = frameOut->geometry(cameraIndex);
+    const kinematics::Transformation T_CW = T_WC.inverse();
+    TemporalFeatureTracker::Predictor predictor;
+    if (temporalParameters_.track_use_prediction) {
+      predictor = [&](const Eigen::Vector3d& p_W, cv::Point2f* pixel) {
+        Eigen::Vector4d hp_W;
+        hp_W << p_W, 1.0;
+        const Eigen::Vector4d hp_C = T_CW * hp_W;
+        if (hp_C[2] <= 0.0) return false;
+        Eigen::Vector2d projection;
+        if (geometry->projectHomogeneous(hp_C, &projection) != cameras::ProjectionStatus::Successful
+            || !projection.allFinite()) return false;
+        *pixel = cv::Point2f(float(projection.x()), float(projection.y()));
+        return true;
+      };
+    }
+    auto tracked = temporalTrackers_[cameraIndex]->propose(image, frameOut->timestamp(), predictor);
     cv::Mat mask(image.size(), CV_8UC1, cv::Scalar(255));
     std::vector<cv::KeyPoint> keys;
     const int radius = int(std::ceil(temporalParameters_.track_min_distance));
@@ -251,34 +428,125 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
       cv::circle(mask, key.pt, radius, cv::Scalar(0), cv::FILLED);
     };
     for (const auto& key : tracked) append(key);
-    std::vector<cv::KeyPoint> detected;
-    featureDetectors_[cameraIndex]->detect(image, detected);
-    for (auto key : detected) {
-      key.class_id = -1;
-      append(key);
+    if (keys.size() < briskDetectionMaximumKeypoints_) {
+      std::vector<cv::KeyPoint> detected;
+      featureDetectors_[cameraIndex]->detect(image, detected);
+      for (auto key : detected) {
+        key.class_id = -1;
+        append(key);
+      }
+    }
+    if (runStereoWithCam0) {
+      // Tag each candidate with its index so cam0 descriptor extraction and cam0->cam1
+      // stereo LK + cam1 descriptor extraction can run in parallel and reconcile surviving IDs.
+      candidateOldClassIds.resize(keys.size());
+      for (size_t i = 0; i < keys.size(); ++i) {
+        candidateOldClassIds[i] = keys[i].class_id;
+        keys[i].class_id = int(i);
+      }
+      candidateKeys = keys;
+      leftPyramid = temporalTrackers_[0]->pendingPyramid();
     }
     frameOut->resetKeypoints(cameraIndex, keys);
   } else {
     frameOut->detect(cameraIndex);
   }
 
-  // extract
-  frameOut->describe(cameraIndex);
+  auto processRightCamera = [&]() {
+    // Left-to-right LK; right features inherit the left track identity (VINS ids_right = ids).
+    std::lock_guard<std::mutex> rightLock(*featureDetectorMutexes_[1]);
+    temporalTrackers_[1]->reset();
+    const kinematics::Transformation T_WC1 =
+        T_WC * frameOut->T_SC(0)->inverse() * (*frameOut->T_SC(1));
+    prepareExtractor(1, frameOut, T_WC1);
+    const auto rightKeys = TemporalFeatureTracker::trackStereo(
+        leftPyramid, frameOut->image(0).size(), frameOut->image(1),
+        candidateKeys, temporalParameters_.track_max_fb_error);
+    frameOut->resetKeypoints(1, rightKeys);
+    frameOut->describe(1);
+    frameOut->computeBackProjections(1);
+  };
 
-  if (temporalParameters_.use_temporal_tracking && !temporalTrackers_.empty()) {
-    std::vector<cv::KeyPoint> keys;
-    for (size_t k = 0; k < frameOut->numKeypoints(cameraIndex); ++k) {
-      cv::KeyPoint key;
-      frameOut->getCvKeypoint(cameraIndex, k, key);
-      keys.push_back(key);
+  std::vector<FeatureTrack> cam0Tracks;
+  std::vector<int> candidateToCam0;
+  auto processPrimaryCamera = [&]() {
+    frameOut->describe(cameraIndex);
+    if (useTemporal) {
+      std::vector<cv::KeyPoint> keys;
+      keys.reserve(frameOut->numKeypoints(cameraIndex));
+      if (runStereoWithCam0) candidateToCam0.assign(candidateKeys.size(), -1);
+      for (size_t k = 0; k < frameOut->numKeypoints(cameraIndex); ++k) {
+        cv::KeyPoint key;
+        frameOut->getCvKeypoint(cameraIndex, k, key);
+        if (runStereoWithCam0) {
+          const int origIdx = key.class_id;
+          if (origIdx >= 0 && size_t(origIdx) < candidateOldClassIds.size()) {
+            candidateToCam0[size_t(origIdx)] = int(k);
+            key.class_id = candidateOldClassIds[size_t(origIdx)];
+          } else {
+            key.class_id = -1;
+          }
+        }
+        keys.push_back(key);
+      }
+      cam0Tracks = temporalTrackers_[cameraIndex]->commit(
+          frameOut->image(cameraIndex), frameOut->timestamp(), keys);
+      for (size_t k = 0; k < cam0Tracks.size(); ++k)
+        frameOut->setFeatureTrack(cameraIndex, k, cam0Tracks[k]);
     }
-    const auto tracks = temporalTrackers_[cameraIndex]->commit(
-        frameOut->image(cameraIndex), frameOut->timestamp(), keys);
-    for (size_t k = 0; k < tracks.size(); ++k) frameOut->setFeatureTrack(cameraIndex, k, tracks[k]);
+    frameOut->computeBackProjections(cameraIndex);
+  };
+
+  if (runStereoWithCam0 && temporalParameters_.parallelise_detection) {
+    stereoWorkerPool().runParallel(2, [&](size_t taskIdx) {
+      if (taskIdx == 0) processPrimaryCamera();
+      else processRightCamera();
+    });
+  } else {
+    processPrimaryCamera();
+    if (runStereoWithCam0) processRightCamera();
   }
 
-  // precompute backprojections
-  frameOut->computeBackProjections(cameraIndex);
+  if (runStereoWithCam0) {
+    const size_t rightCount = frameOut->numKeypoints(1);
+    std::vector<size_t> keptRight;
+    keptRight.reserve(rightCount);
+    std::vector<FeatureTrack> rightTracks;
+    rightTracks.reserve(rightCount);
+    for (size_t k1 = 0; k1 < rightCount; ++k1) {
+      cv::KeyPoint key;
+      frameOut->getCvKeypoint(1, k1, key);
+      const int origIdx = key.class_id;
+      const int k0 = (origIdx >= 0 && size_t(origIdx) < candidateToCam0.size())
+          ? candidateToCam0[size_t(origIdx)] : -1;
+      if (k0 < 0) continue;
+      FeatureTrack track = cam0Tracks[size_t(k0)];
+      track.association = FeatureAssociation::None;
+      keptRight.push_back(k1);
+      rightTracks.push_back(track);
+    }
+    if (keptRight.size() == rightCount) {
+      for (size_t k1 = 0; k1 < rightTracks.size(); ++k1)
+        frameOut->setFeatureTrack(1, k1, rightTracks[k1]);
+    } else {
+      std::vector<cv::KeyPoint> filteredKeys;
+      filteredKeys.reserve(keptRight.size());
+      cv::Mat filteredDescriptors(int(keptRight.size()), 48, CV_8UC1);
+      for (size_t idx = 0; idx < keptRight.size(); ++idx) {
+        const size_t src = keptRight[idx];
+        cv::KeyPoint key;
+        frameOut->getCvKeypoint(1, src, key);
+        filteredKeys.push_back(key);
+        if (const unsigned char* desc = frameOut->keypointDescriptor(1, src))
+          std::memcpy(filteredDescriptors.ptr(int(idx)), desc, 48);
+      }
+      frameOut->resetKeypoints(1, filteredKeys);
+      frameOut->resetDescriptors(1, filteredDescriptors);
+      for (size_t idx = 0; idx < rightTracks.size(); ++idx)
+        frameOut->setFeatureTrack(1, idx, rightTracks[idx]);
+      frameOut->computeBackProjections(1);
+    }
+  }
 
   return true;
 }
@@ -1032,29 +1300,6 @@ bool Frontend::dataAssociationAndInitialization(
   default:
     OKVIS_THROW(Exception, "Unsupported distortion type.")
     break;
-  }
-
-
-  // remove outliers, as the last matching step may have introduced some:
-  switch (distortionType) {
-  case okvis::cameras::NCameraSystem::RadialTangential: {
-    removeOutliers<cameras::PinholeCamera<cameras::RadialTangentialDistortion>>(
-      estimator, params.nCameraSystem, framesInOut);
-    break;
-  }
-  case okvis::cameras::NCameraSystem::Equidistant: {
-    removeOutliers<cameras::PinholeCamera<cameras::EquidistantDistortion>>(
-      estimator, params.nCameraSystem, framesInOut);
-    break;
-  }
-  case okvis::cameras::NCameraSystem::RadialTangential8: {
-    removeOutliers<okvis::cameras::PinholeCamera<cameras::RadialTangentialDistortion8>>(
-      estimator, params.nCameraSystem, framesInOut);
-    break;
-  }
-  default:
-    OKVIS_THROW(Exception, "Unsupported distortion type.")
-    break;
   } //ToDo:EUCM
 
 #ifdef OKVIS_USE_NN
@@ -1101,6 +1346,25 @@ bool Frontend::dataAssociationAndInitialization(
   }
 #endif
   estimator.cleanUnobservedLandmarks();
+
+  // VINS predictPtsInNextFrame(): latest 3D estimates of this frame's tracks seed the
+  // next image's LK initial flow.
+  if (params.frontend.use_temporal_tracking) {
+    std::map<uint64_t, Eigen::Vector3d> trackPoints;
+    for (size_t im = 0; im < framesInOut->numFrames(); ++im)
+      for (size_t k = 0; k < framesInOut->numKeypoints(im); ++k) {
+        const auto track = framesInOut->featureTrack(im, k);
+        const LandmarkId landmark(framesInOut->landmarkId(im, k));
+        if (!track.id || !landmark.isInitialised() || !estimator.isLandmarkAdded(landmark)
+            || !estimator.isLandmarkInitialised(landmark)
+            || !estimator.isObserved(KeypointIdentifier{framesInOut->id(), im, k})) continue;
+        MapPoint2 point;
+        if (!estimator.getLandmark(landmark, point) || !point.point.allFinite()
+            || std::abs(point.point[3]) < 1.e-12) continue;
+        trackPoints[track.id] = point.point.head<3>() / point.point[3];
+      }
+    submitTrackPoints(trackPoints);
+  }
 
   if (*asKeyframe && isInitialized_
       && (params.estimator.do_loop_closures || !componentDBows_.empty()))
@@ -1311,12 +1575,14 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
   if (params.frontend.use_temporal_tracking && !loopClosureLandmarksToUseExclusively) {
     std::set<StateId> live(estimator.keyFrames().begin(), estimator.keyFrames().end());
     live.insert(estimator.imuFrames().begin(), estimator.imuFrames().end());
-    for (size_t im = 0; im < current->numFrames(); ++im) {
-      std::map<uint64_t, LandmarkId> bindings;
-      std::set<uint64_t> ambiguous;
-      for (const auto& id : live) {
-        if (id == StateId(currentFrameId)) continue;
-        const auto older = estimator.multiFrame(id);
+    // Track IDs are global; with VINS stereo tracking cam1 inherits cam0 IDs, so a binding
+    // observed in any camera identifies the same physical point in every camera.
+    std::map<uint64_t, LandmarkId> bindings;
+    std::set<uint64_t> ambiguous;
+    for (const auto& id : live) {
+      if (id == StateId(currentFrameId)) continue;
+      const auto older = estimator.multiFrame(id);
+      for (size_t im = 0; im < older->numFrames(); ++im) {
         for (size_t k = 0; k < older->numKeypoints(im); ++k) {
           const auto track = older->featureTrack(im, k);
           const LandmarkId landmark(older->landmarkId(im, k));
@@ -1326,6 +1592,8 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
           if (!inserted.second && inserted.first->second != landmark) ambiguous.insert(track.id);
         }
       }
+    }
+    for (size_t im = 0; im < current->numFrames(); ++im) {
       std::set<LandmarkId> used;
       const auto camera = current->geometryAs<CAMERA_GEOMETRY>(im);
       const auto T_CW = (estimator.pose(StateId(currentFrameId))
@@ -1556,20 +1824,14 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     std::vector<size_t> ctrs(num_matching_threads);
     std::vector<double> reprErrors(num_matching_threads);
 
-    std::vector<std::thread*> threads(num_matching_threads, nullptr);
+    matchingWorkerPool().runParallel(num_matching_threads, [&](size_t t) {
+      matchToMapByThread<CAMERA_GEOMETRY>(
+          t, num_matching_threads, estimator, params, currentFrameId,
+          loopClosureLandmarksToUseExclusively, T_WS1, landmarksToMatch,
+          numKeypoints, pointMap, im, multiFrame, distances, lmIds, hps_W,
+          ctrs, reprErrors);
+    });
     for(size_t t = 0; t<num_matching_threads; ++t) {
-      threads[t] = new std::thread(
-          &Frontend::matchToMapByThread<CAMERA_GEOMETRY>, this, t, num_matching_threads,
-              std::cref(estimator), std::cref(params), currentFrameId,
-              loopClosureLandmarksToUseExclusively, std::cref(T_WS1),
-              std::cref(landmarksToMatch), numKeypoints,
-              std::cref(pointMap), im, std::cref(multiFrame), std::ref(distances),
-              std::ref(lmIds), std::ref(hps_W), std::ref(ctrs), std::ref(reprErrors));
-    }
-
-    for(size_t t = 0; t<num_matching_threads; ++t) {
-      threads[t]->join();
-      delete threads[t];
       reprErr += reprErrors[t];
     }
     matchingTimer.stop();
@@ -1621,30 +1883,172 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     }
     numInitIter += 2;
   }
+  const auto countVisualInliers = [&](const kinematics::Transformation& T_WS_check) {
+    int inliers = 0;
+    for (size_t im = 0; im < multiFrame->numFrames(); ++im) {
+      const kinematics::Transformation T_CiW = (T_WS_check * (*multiFrame->T_SC(im))).inverse();
+      const auto camera = multiFrame->geometryAs<CAMERA_GEOMETRY>(im);
+      for (size_t k = 0; k < multiFrame->numKeypoints(im); ++k) {
+        const uint64_t lmId = multiFrame->landmarkId(im, k);
+        if (!lmId) continue;
+        Eigen::Vector2d pt, proj;
+        MapPoint2 lm;
+        if (!multiFrame->getKeypoint(im, k, pt) || !estimator.getLandmark(LandmarkId(lmId), lm))
+          continue;
+        if (camera->projectHomogeneous(T_CiW * Eigen::Vector4d(lm.point), &proj)
+                == cameras::ProjectionStatus::Successful
+            && (proj - pt).norm() <= 4.0) {
+          ++inliers;
+        }
+      }
+    }
+    return inliers;
+  };
+
   bool secondRansac = false;
+  bool firstRansacSuccess = false;
+  kinematics::Transformation T_WS_ransac;
+  int firstRansacInliers = 0;
   if(runRansac) {
-    const bool ransacSuccess = runRansac3d2d(estimator, multiFrame->cameraSystem(), multiFrame,
-                                             runRansac, ransacRemoveOutliers);
+    firstRansacSuccess = runRansac3d2d(estimator, multiFrame->cameraSystem(), multiFrame,
+                                       runRansac, ransacRemoveOutliers);
     T_WS1 = estimator.pose(StateId(currentFrameId));
-    if (!ransacSuccess) {
+    if (firstRansacSuccess) {
+      T_WS_ransac = T_WS1;
+      firstRansacInliers = countVisualInliers(T_WS_ransac);
+    } else {
       numInitIter += 4;
       secondRansac = true;
     }
   }
 
+  const auto refinePoseOnly = [&](const kinematics::Transformation& initialPose,
+                                  int maxIter,
+                                  kinematics::Transformation* poseOut) {
+    if (!poseOut) return false;
+    ceres::PoseManifold poseManifold;
+    ::ceres::CauchyLoss loss(3.0);
+    ceres::PoseParameterBlock pose(initialPose, currentFrameId);
+    std::vector<std::shared_ptr<ceres::PoseParameterBlock>> extrinsics;
+    std::map<uint64_t, std::shared_ptr<ceres::HomogeneousPointParameterBlock>> landmarks;
+    std::vector<std::shared_ptr<ceres::ReprojectionError<CAMERA_GEOMETRY>>> errors;
+    ::ceres::Problem::Options options;
+    options.manifold_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
+    options.loss_function_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
+    options.cost_function_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
+    ::ceres::Problem problem(options);
+    problem.AddParameterBlock(pose.parameters(), 7, &poseManifold);
+    extrinsics.reserve(multiFrame->numFrames());
+    for (size_t im = 0; im < multiFrame->numFrames(); ++im) {
+      auto extrinsic = std::make_shared<ceres::PoseParameterBlock>(
+          estimator.extrinsics(StateId(currentFrameId), im), im + 1);
+      problem.AddParameterBlock(extrinsic->parameters(), 7, &poseManifold);
+      problem.SetParameterBlockConstant(extrinsic->parameters());
+      extrinsics.push_back(std::move(extrinsic));
+    }
+    size_t residualCount = 0;
+    for (size_t im = 0; im < multiFrame->numFrames(); ++im) {
+      const auto camera = multiFrame->geometryAs<CAMERA_GEOMETRY>(im);
+      for (size_t k = 0; k < multiFrame->numKeypoints(im); ++k) {
+        const uint64_t lmId = multiFrame->landmarkId(im, k);
+        if (!lmId) continue;
+        MapPoint2 lm;
+        if (!estimator.getLandmark(LandmarkId(lmId), lm) || !lm.isInitialised) continue;
+        const Eigen::Vector4d hp(lm.point);
+        if (!hp.allFinite() || std::abs(hp[3]) < 1.0e-12) continue;
+        Eigen::Vector2d pixel;
+        double kpSize = 1.0;
+        if (!multiFrame->getKeypoint(im, k, pixel) || !pixel.allFinite()
+            || !multiFrame->getKeypointSize(im, k, kpSize) || !std::isfinite(kpSize)
+            || kpSize <= 0.0) continue;
+        double infoWeight = 64.0 / (kpSize * kpSize);
+        if (lm.classification == 10 || lm.classification == 11) infoWeight = 0.00001;
+        auto& landmark = landmarks[lmId];
+        if (!landmark) {
+          landmark = std::make_shared<ceres::HomogeneousPointParameterBlock>(hp, lmId);
+          problem.AddParameterBlock(landmark->parameters(), 4);
+          problem.SetParameterBlockConstant(landmark->parameters());
+        }
+        auto error = std::make_shared<ceres::ReprojectionError<CAMERA_GEOMETRY>>(
+            camera, im, pixel, infoWeight * Eigen::Matrix2d::Identity());
+        problem.AddResidualBlock(error.get(), &loss, pose.parameters(),
+                                 landmark->parameters(), extrinsics[im]->parameters());
+        errors.push_back(std::move(error));
+        ++residualCount;
+      }
+    }
+    if (residualCount < 12) return false;
+    ::ceres::Solver::Options solverOptions;
+    solverOptions.num_threads = 1;
+    solverOptions.linear_solver_type = ::ceres::DENSE_QR;
+    solverOptions.max_num_iterations = std::max(2, maxIter);
+    solverOptions.max_solver_time_in_seconds = 0.004;
+    solverOptions.minimizer_progress_to_stdout = false;
+    ::ceres::Solver::Summary summary;
+    ::ceres::Solve(solverOptions, &problem, &summary);
+    if (!summary.IsSolutionUsable() || !pose.estimate().T().allFinite()) return false;
+    *poseOut = pose.estimate();
+    return true;
+  };
+
   // do optimisation
   std::vector<StateId> updatedStatesRealtime;
   if(!loopClosureLandmarksToUseExclusively && ctr > 3) {
-    estimator.optimiseRealtimeGraph(
-        numInitIter, updatedStatesRealtime, params.estimator.realtime_num_threads,
-        false, true, isInitialized_);
-    /*int numInliers = */removeOutliers<CAMERA_GEOMETRY>(estimator,
-                                    params.nCameraSystem,
-                                    estimator.multiFrame(StateId(currentFrameId)));
-    estimator.optimiseRealtimeGraph(
-      2, updatedStatesRealtime, params.estimator.realtime_num_threads,
-      false, true, isInitialized_);
-    T_WS1 = estimator.pose(StateId(currentFrameId));
+    bool fastRefined = false;
+    if (isInitialized_ && ctr >= 15) {
+      // Lightweight pose-only DENSE_QR solve avoids freezing/unfreezing all sliding-window
+      // landmarks twice per frame; full-graph 3 Optimise still jointly refines velocity/bias/IMU/LiDAR.
+      kinematics::Transformation refinedPose;
+      if (refinePoseOnly(T_WS1, numInitIter + 2, &refinedPose)) {
+        const int postOptInliers = countVisualInliers(refinedPose);
+        if (firstRansacSuccess && firstRansacInliers >= 12
+            && postOptInliers < std::max(12, firstRansacInliers / 2)) {
+          estimator.setPose(StateId(currentFrameId), T_WS_ransac);
+          removeOutliers<CAMERA_GEOMETRY>(estimator, params.nCameraSystem, multiFrame);
+          T_WS1 = T_WS_ransac;
+          fastRefined = true;
+        } else if (postOptInliers >= 12) {
+          estimator.setPose(StateId(currentFrameId), refinedPose);
+          const int remaining = removeOutliers<CAMERA_GEOMETRY>(
+              estimator, params.nCameraSystem, multiFrame);
+          if (remaining < ctr && remaining >= 12) {
+            kinematics::Transformation polishedPose;
+            if (refinePoseOnly(refinedPose, 2, &polishedPose)
+                && countVisualInliers(polishedPose) >= remaining) {
+              estimator.setPose(StateId(currentFrameId), polishedPose);
+            }
+          }
+          T_WS1 = estimator.pose(StateId(currentFrameId));
+          fastRefined = true;
+        }
+      }
+    }
+    if (!fastRefined) {
+      estimator.optimiseRealtimeGraph(
+          numInitIter, updatedStatesRealtime, params.estimator.realtime_num_threads,
+          false, true, isInitialized_);
+      const kinematics::Transformation T_WS_opt = estimator.pose(StateId(currentFrameId));
+      const int postOptInliers = firstRansacSuccess ? countVisualInliers(T_WS_opt) : 0;
+      if (firstRansacSuccess && firstRansacInliers >= 12
+          && postOptInliers < std::max(12, firstRansacInliers / 2)) {
+        // Frozen previous states' IMU/LiDAR priors pulled the pose away from the GP3P visual
+        // consensus. Keep the RANSAC pose and verified visual observations so the subsequent
+        // full-window optimisation (with unfrozen velocity/bias) can jointly recover.
+        estimator.setPose(StateId(currentFrameId), T_WS_ransac);
+        removeOutliers<CAMERA_GEOMETRY>(estimator,
+                                        params.nCameraSystem,
+                                        estimator.multiFrame(StateId(currentFrameId)));
+        T_WS1 = T_WS_ransac;
+      } else {
+        /*int numInliers = */removeOutliers<CAMERA_GEOMETRY>(estimator,
+                                        params.nCameraSystem,
+                                        estimator.multiFrame(StateId(currentFrameId)));
+        estimator.optimiseRealtimeGraph(
+          2, updatedStatesRealtime, params.estimator.realtime_num_threads,
+          false, true, isInitialized_);
+        T_WS1 = estimator.pose(StateId(currentFrameId));
+      }
+    }
   }
   if (ctr <= 3 && isInitialized_) {
     secondRansac = true;
@@ -1675,21 +2079,12 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     AlignedVector<Eigen::Vector4d> hps_W(numKeypoints, Eigen::Vector4d::Zero());
     std::vector<size_t> ctrs(num_matching_threads);
 
-    std::vector<std::thread*> threads(num_matching_threads, nullptr);
-    for(size_t t = 0; t<num_matching_threads; ++t) {
-      threads[t] = new std::thread(
-          &Frontend::matchToMapByThreadUnitialised<CAMERA_GEOMETRY>, this, t, num_matching_threads,
-              std::cref(estimator), std::cref(params), currentFrameId,
-              loopClosureLandmarksToUseExclusively, std::cref(T_WS1),
-              std::cref(landmarksToMatchVec[im]), numKeypoints,
-              std::cref(pointMap), im, std::cref(multiFrame), std::ref(distances),
-              std::ref(lmIds), std::ref(hps_W), std::ref(ctrs));
-    }
-
-    for(size_t t = 0; t<num_matching_threads; ++t) {
-      threads[t]->join();
-      delete threads[t];
-    }
+    matchingWorkerPool().runParallel(num_matching_threads, [&](size_t t) {
+      matchToMapByThreadUnitialised<CAMERA_GEOMETRY>(
+          t, num_matching_threads, estimator, params, currentFrameId,
+          loopClosureLandmarksToUseExclusively, T_WS1, landmarksToMatchVec[im],
+          numKeypoints, pointMap, im, multiFrame, distances, lmIds, hps_W, ctrs);
+    });
 
     // now insert observations
     for(size_t k = 0; k < numKeypoints; ++k) {
@@ -1778,12 +2173,21 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     const bool ransacSuccess = runRansac3d2d(estimator, multiFrame->cameraSystem(), multiFrame,
                                              secondRansac, ransacRemoveOutliers);
     T_WS1 = estimator.pose(StateId(currentFrameId));
+    const kinematics::Transformation T_WS_secondRansac = T_WS1;
+    const int secondRansacInliers = ransacSuccess ? countVisualInliers(T_WS_secondRansac) : 0;
     if (!ransacSuccess) {
       numInitIter += 4;
     }
     estimator.optimiseRealtimeGraph(
     numInitIter, updatedStatesRealtime, params.estimator.realtime_num_threads,
         false, true, isInitialized_);
+    if (ransacSuccess && secondRansacInliers >= 12) {
+      const int postRecoveryInliers = countVisualInliers(estimator.pose(StateId(currentFrameId)));
+      if (postRecoveryInliers < std::max(12, secondRansacInliers / 2)) {
+        estimator.setPose(StateId(currentFrameId), T_WS_secondRansac);
+        T_WS1 = T_WS_secondRansac;
+      }
+    }
   }
   //OKVIS_ASSERT_TRUE(Exception, estimator.areLandmarksInFrontOfCameras(), "after match to map")
 
@@ -2100,111 +2504,100 @@ int Frontend::matchMotionStereo(Estimator& estimator, const ViParameters &params
 
       AlignedVector<MatchInfo> matchInfos(k0Size);
 
-      // vector container stores threads
-      std::vector<std::thread> workers;
-      for (size_t t = 0; t < size_t(params.frontend.num_matching_threads); t++) {
-        workers.push_back(std::thread([this, t, k0Size, im, &multiFrame0, &estimator, f0, k1s,
-                                      &T_WC0, &T_WC1, &multiFrame1, &olderFrameId, &matchInfos,
-                                       &params, &camera, desc1]() {
-          for(size_t k0 = t; k0 < k0Size; k0 += size_t(params.frontend.num_matching_threads)) {
-            uint64_t id0 = multiFrame0->landmarkId(im, k0);
-            if(id0) {
-              if(!estimator.isLandmarkAdded(LandmarkId(id0))) {
-                continue; // weird
-              }
-              if(estimator.isLandmarkInitialised(LandmarkId(id0))) {
-                continue; // already matched
-              }
+      matchingWorkerPool().runParallel(size_t(params.frontend.num_matching_threads), [&](size_t t) {
+        for(size_t k0 = t; k0 < k0Size; k0 += size_t(params.frontend.num_matching_threads)) {
+          uint64_t id0 = multiFrame0->landmarkId(im, k0);
+          if(id0) {
+            if(!estimator.isLandmarkAdded(LandmarkId(id0))) {
+              continue; // weird
             }
-
-            uint32_t distances = briskMatchingThreshold_;
-            bool initialisable = false;
-            double quality = 0.0;
-            Eigen::Vector4d hps_W(0,0,0,0);
-            size_t k1_max=1000;
-
-            // pre-fetch frame 0 stuff
-            const uchar* d0 = multiFrame0->keypointDescriptor(im, k0);
-            double size0;
-            multiFrame0->getKeypointSize(im, k0, size0);
-            Eigen::Vector2d pt0;
-            multiFrame0->getKeypoint(im, k0, pt0);
-            Eigen::Vector3d e0_C;
-            if(!multiFrame0->getBackProjection(im, k0, e0_C)) continue;
-            const Eigen::Vector3d e0_W = (T_WC0.C()*e0_C).normalized();
-            const double sigma = size0/f0 * 0.125;
-
-            if(estimator.isObserved(KeypointIdentifier{olderFrameId.value(), im, k0})) {
+            if(estimator.isLandmarkInitialised(LandmarkId(id0))) {
               continue; // already matched
             }
+          }
 
-            for(size_t kk = 0; kk < k1s.size(); ++kk) {
-              const size_t k1 = k1s[kk];
-              const uint32_t dist = brisk::Hamming::PopcntofXORed(
-                  d0, desc1.data+kk*48, 3);
-              if(dist < distances) {
-                // it's a match!
+          uint32_t distances = briskMatchingThreshold_;
+          bool initialisable = false;
+          double quality = 0.0;
+          Eigen::Vector4d hps_W(0,0,0,0);
+          size_t k1_max=1000;
 
-                // triangulate
-                bool isValid = false;
-                bool isParallel = false;
-                Eigen::Vector3d e1_C;
-                if(!multiFrame1->getBackProjection(im, k1, e1_C)) continue;
-                const Eigen::Vector3d e1_W = (T_WC1.C()*e1_C).normalized();
-                if(e0_W.dot(e1_W) < 0.5) continue;
+          // pre-fetch frame 0 stuff
+          const uchar* d0 = multiFrame0->keypointDescriptor(im, k0);
+          double size0;
+          multiFrame0->getKeypointSize(im, k0, size0);
+          Eigen::Vector2d pt0;
+          multiFrame0->getKeypoint(im, k0, pt0);
+          Eigen::Vector3d e0_C;
+          if(!multiFrame0->getBackProjection(im, k0, e0_C)) continue;
+          const Eigen::Vector3d e0_W = (T_WC0.C()*e0_C).normalized();
+          const double sigma = size0/f0 * 0.125;
 
-                Eigen::Vector4d hp_W = triangulation::triangulateFast(
-                      T_WC0.r(), e0_W, T_WC1.r(), e1_W, sigma, isValid, isParallel);
+          if(estimator.isObserved(KeypointIdentifier{olderFrameId.value(), im, k0})) {
+            continue; // already matched
+          }
 
-                if(!isValid) {
-                  continue;
-                }
+          for(size_t kk = 0; kk < k1s.size(); ++kk) {
+            const size_t k1 = k1s[kk];
+            const uint32_t dist = brisk::Hamming::PopcntofXORed(
+                d0, desc1.data+kk*48, 3);
+            if(dist < distances) {
+              // it's a match!
 
-                // check if too close (out of focus)
-                const Eigen::Vector4d hp_C0 = (T_WC0.inverse()*hp_W);
-                const Eigen::Vector4d hp_C1 = (T_WC1.inverse()*hp_W);
+              // triangulate
+              bool isValid = false;
+              bool isParallel = false;
+              Eigen::Vector3d e1_C;
+              if(!multiFrame1->getBackProjection(im, k1, e1_C)) continue;
+              const Eigen::Vector3d e1_W = (T_WC1.C()*e1_C).normalized();
+              if(e0_W.dot(e1_W) < 0.5) continue;
 
-                if(e0_W.transpose()*e1_W < 0.8) {
-                  isValid = false;
-                }
+              Eigen::Vector4d hp_W = triangulation::triangulateFast(
+                    T_WC0.r(), e0_W, T_WC1.r(), e1_W, sigma, isValid, isParallel);
 
-                hp_W = hp_W/hp_W[3];
-                if(hp_C0[2]/hp_C0[3] < 0.2) {
-                  isValid = false;
-                }
-                if(hp_C1[2]/hp_C1[3] < 0.2) {
-                  isValid = false;
-                }
-
-                // remember
-                if(/*dist<distances && */isValid) {
-                  k1_max = k1;
-                  distances=dist;
-                  quality = acos((hp_W.head<3>()-T_WC0.r()).normalized()
-                                 .dot((hp_W.head<3>()-T_WC1.r()).normalized()));
-                  hps_W = hp_W;
-                  initialisable = !isParallel;
-                }
+              if(!isValid) {
+                continue;
               }
-            }
 
-            // add observations and initialise
-            if(distances < briskMatchingThreshold_) {
-              Eigen::Vector2d pt1p;
-              Eigen::Vector2d pt1;
-              multiFrame1->getKeypoint(im, k1_max, pt1);
-              auto s1 = camera->projectHomogeneous(T_WC1.inverse()*hps_W, &pt1p);
-              if(s1 == cameras::ProjectionStatus::Successful && (pt1-pt1p).norm()<4.0) {
-                matchInfos[k0] = MatchInfo{hps_W, k1_max, true, initialisable, quality};
+              // check if too close (out of focus)
+              const Eigen::Vector4d hp_C0 = (T_WC0.inverse()*hp_W);
+              const Eigen::Vector4d hp_C1 = (T_WC1.inverse()*hp_W);
+
+              if(e0_W.transpose()*e1_W < 0.8) {
+                isValid = false;
+              }
+
+              hp_W = hp_W/hp_W[3];
+              if(hp_C0[2]/hp_C0[3] < 0.2) {
+                isValid = false;
+              }
+              if(hp_C1[2]/hp_C1[3] < 0.2) {
+                isValid = false;
+              }
+
+              // remember
+              if(/*dist<distances && */isValid) {
+                k1_max = k1;
+                distances=dist;
+                quality = acos((hp_W.head<3>()-T_WC0.r()).normalized()
+                               .dot((hp_W.head<3>()-T_WC1.r()).normalized()));
+                hps_W = hp_W;
+                initialisable = !isParallel;
               }
             }
           }
-        }));
-      }
 
-      // join all matcher threads
-      std::for_each(workers.begin(), workers.end(), [](std::thread &worker) {
-          worker.join();
+          // add observations and initialise
+          if(distances < briskMatchingThreshold_) {
+            Eigen::Vector2d pt1p;
+            Eigen::Vector2d pt1;
+            multiFrame1->getKeypoint(im, k1_max, pt1);
+            auto s1 = camera->projectHomogeneous(T_WC1.inverse()*hps_W, &pt1p);
+            if(s1 == cameras::ProjectionStatus::Successful && (pt1-pt1p).norm()<4.0) {
+              matchInfos[k0] = MatchInfo{hps_W, k1_max, true, initialisable, quality};
+            }
+          }
+        }
       });
 
       // finally insert the actual matches
@@ -2308,70 +2701,93 @@ void Frontend::matchStereo(Estimator &estimator, std::shared_ptr<okvis::MultiFra
         const auto camera1 = multiFrame->geometryAs<CAMERA_GEOMETRY>(im1);
         const double f0 = 0.5* (camera0->focalLengthU() + camera0->focalLengthV());
         const double f1 = 0.5* (camera1->focalLengthU() + camera1->focalLengthV());
+        // VINS stereo: cam0/cam1 correspondences come from left-right LK (shared track
+        // IDs) instead of BRISK descriptor matching. Other camera pairs keep BRISK.
+        const bool lkPair = im0 == 0 && im1 == 1
+            && stereoTrackingPair(params.frontend, *multiFrame);
+        std::map<uint64_t, size_t> rightByTrack;
+        if (lkPair)
+          for (size_t k1 = 0; k1 < k1Size; ++k1)
+            if (const uint64_t track = multiFrame->featureTrack(im1, k1).id)
+              rightByTrack.emplace(track, k1);
+
+        // Triangulate one candidate correspondence with the original OKVIS checks.
+        const auto triangulatePair = [&](size_t k0, size_t k1, Eigen::Vector4d& hp_out,
+                                         bool& initialisableOut) {
+          double size0, size1;
+          multiFrame->getKeypointSize(im0, k0, size0);
+          multiFrame->getKeypointSize(im1, k1, size1);
+          const double sigma = std::max(size0/f0, size1/f1) * 0.125;
+
+          // triangulate
+          bool isValid = false;
+          bool isParallel = false;
+          Eigen::Vector3d e0_C, e1_C;
+          if(!multiFrame->getBackProjection(im0, k0, e0_C)) return false;
+          if(!multiFrame->getBackProjection(im1, k1, e1_C)) return false;
+          Eigen::Vector3d e0_W = (T_WC0.C()*e0_C).normalized();
+          Eigen::Vector3d e1_W = (T_WC1.C()*e1_C).normalized();
+          Eigen::Vector4d hp_W = triangulation::triangulateFast(
+                T_WC0.r(), e0_W, T_WC1.r(), e1_W, sigma, isValid, isParallel);
+          if (!isValid || !hp_W.allFinite() || std::abs(hp_W[3]) < 1.e-12) return false;
+
+          // check if too close
+          const Eigen::Vector4d hp_C0 = (T_WC0.inverse()*hp_W);
+          const Eigen::Vector4d hp_C1 = (T_WC1.inverse()*hp_W);
+
+          hp_W = hp_W/hp_W[3];
+
+          if(hp_C0[2]/hp_C0[3] < 0.1) {
+            isValid = false;
+          }
+          if(hp_C1[2]/hp_C1[3] <  0.1) {
+            isValid = false;
+          }
+
+          if(e0_W.transpose()*e1_W < 0.8) {
+            isValid = false;
+          }
+          if (isValid) {
+            hp_out = hp_W;
+            initialisableOut = !isParallel;
+          }
+          return isValid;
+        };
+
         for(size_t k0 = 0; k0 < k0Size; ++k0) {
           if (params.frontend.use_temporal_tracking
               && multiFrame->featureTrack(im0, k0).reserved(params.frontend.track_min_length)) continue;
 
-          double distances = briskMatchingThreshold_;
           bool initialisable=  false;
           Eigen::Vector4d hps_W;
           size_t k1_match = 0;
+          bool matched = false;
 
-          for(size_t k1 = 0; k1 < k1Size; ++k1) {
-            if (params.frontend.use_temporal_tracking
-                && multiFrame->featureTrack(im1, k1).reserved(params.frontend.track_min_length)) continue;
-            const auto dist = brisk::Hamming::PopcntofXORed(
-                multiFrame->keypointDescriptor(im0, k0),
-                  multiFrame->keypointDescriptor(im1, k1), 3);
-            if(dist < distances) {
-              // it's a match!
-              double size0, size1;
-              multiFrame->getKeypointSize(im0, k0, size0);
-              multiFrame->getKeypointSize(im1, k1, size1);
-              Eigen::Vector2d pt0, pt1;
-              multiFrame->getKeypoint(im0, k0, pt0);
-              multiFrame->getKeypoint(im1, k1, pt1);
-              const double sigma = std::max(size0/f0, size1/f1) * 0.125;
-
-              // triangulate
-              bool isValid = false;
-              bool isParallel = false;
-              Eigen::Vector3d e0_C, e1_C;
-              if(!multiFrame->getBackProjection(im0, k0, e0_C)) continue;
-              if(!multiFrame->getBackProjection(im1, k1, e1_C)) continue;
-              Eigen::Vector3d e0_W = (T_WC0.C()*e0_C).normalized();
-              Eigen::Vector3d e1_W = (T_WC1.C()*e1_C).normalized();
-              Eigen::Vector4d hp_W = triangulation::triangulateFast(
-                    T_WC0.r(), e0_W, T_WC1.r(), e1_W, sigma, isValid, isParallel);
-
-              // check if too close
-              const Eigen::Vector4d hp_C0 = (T_WC0.inverse()*hp_W);
-              const Eigen::Vector4d hp_C1 = (T_WC1.inverse()*hp_W);
-
-              hp_W = hp_W/hp_W[3];
-
-              if(hp_C0[2]/hp_C0[3] < 0.1) {
-                isValid = false;
-              }
-              if(hp_C1[2]/hp_C1[3] <  0.1) {
-                isValid = false;
-              }
-
-              if(e0_W.transpose()*e1_W < 0.8) {
-                isValid = false;
-              }
-
-              // add observations and initialise
-              if(isValid) {
+          if (lkPair) {
+            const auto right = rightByTrack.find(multiFrame->featureTrack(im0, k0).id);
+            if (multiFrame->featureTrack(im0, k0).id && right != rightByTrack.end()
+                && triangulatePair(k0, right->second, hps_W, initialisable)) {
+              k1_match = right->second;
+              matched = true;
+            }
+          } else {
+            double distances = briskMatchingThreshold_;
+            for(size_t k1 = 0; k1 < k1Size; ++k1) {
+              if (params.frontend.use_temporal_tracking
+                  && multiFrame->featureTrack(im1, k1).reserved(params.frontend.track_min_length)) continue;
+              const auto dist = brisk::Hamming::PopcntofXORed(
+                  multiFrame->keypointDescriptor(im0, k0),
+                    multiFrame->keypointDescriptor(im1, k1), 3);
+              if(dist < distances && triangulatePair(k0, k1, hps_W, initialisable)) {
+                // it's a match!
                 distances = dist;
-                hps_W = hp_W;
                 k1_match = k1;
-                initialisable = !isParallel;
+                matched = true;
               }
             }
           }
 
-          if(distances<briskMatchingThreshold_) {
+          if(matched) {
             Eigen::Vector2d pt0, pt1;
             multiFrame->getKeypoint(im0, k0, pt0);
             multiFrame->getKeypoint(im1, k1_match, pt1);
@@ -2520,7 +2936,7 @@ bool Frontend::runRansac3d2d(
     estimator, nCameraSystem, currentFrame);
 
   size_t numCorrespondences = adapter.getNumberCorrespondences();
-  if (numCorrespondences < 10) return int(numCorrespondences);
+  if (numCorrespondences < 10) return false;
 
   // create a RelativePoseSac problem and RANSAC
   typedef opengv::sac_problems::absolute_pose::FrameAbsolutePoseSacProblem<
@@ -2530,14 +2946,17 @@ bool Frontend::runRansac3d2d(
         new AbsoluteModel(adapter, AbsoluteModel::Algorithm::GP3P));
   ransac.sac_model_ = absposeproblem_ptr;
   ransac.threshold_ = 16;
-  ransac.max_iterations_ = 50;
+  ransac.max_iterations_ = 80;
   // initial guess not needed...
   // run the ransac
   ransac.computeModel(0);
 
   // deal with outliers and assign transformation
   numInliers = int(ransac.inliers_.size());
-  if (numInliers >= 10 && double(ransac.inliers_.size())/double(numCorrespondences)>0.7) {
+  const double inlierRatio = double(ransac.inliers_.size()) / double(numCorrespondences);
+  if ((numInliers >= 10 && inlierRatio > 0.7)
+      || (numInliers >= 15 && inlierRatio > 0.5)
+      || (numInliers >= 30 && inlierRatio > 0.45)) {
     // kick out outliers:
     if(removeOutliers) {
       std::vector<bool> inliers(numCorrespondences, false);
@@ -2566,8 +2985,7 @@ bool Frontend::runRansac3d2d(
     }
     return true;
   } else {
-    LOG(INFO) << "RANSAC FAIL: " << numInliers << " inliers, ratio = "
-              << double(ransac.inliers_.size())/double(numCorrespondences);
+    LOG(INFO) << "RANSAC FAIL: " << numInliers << " inliers, ratio = " << inlierRatio;
   }
   return false;
 }

@@ -19,13 +19,25 @@
 #include <okvis/ceres/ImuError.hpp>
 #include <okvis/ceres/PoseParameterBlock.hpp>
 #include <okvis/ceres/ReprojectionError.hpp>
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wpedantic"
+#include <opengv/absolute_pose/NoncentralAbsoluteAdapter.hpp>
+#include <opengv/sac/Ransac.hpp>
+#include <opengv/sac_problems/absolute_pose/AbsolutePoseSacProblem.hpp>
+#pragma GCC diagnostic pop
 
 namespace okvis {
 namespace {
 constexpr double kGridCellPixels = 24.0;
 constexpr double kSearchRadiusPixels = 30.0;
+constexpr double kLostSearchRadiusPixels = 70.0;
+constexpr double kMaxRecoverySearchRadiusPixels = 80.0;
+constexpr double kFeedbackLagWidenThresholdSec = 0.15;
+constexpr double kLargeReprojErrorPixels = 12.0;
 constexpr size_t kMaxKeypointsPerCell = 64;
 constexpr size_t kMaxCandidatesPerProjection = 128;
+constexpr size_t kMaxRecoveryCandidatesPerProjection = 256;
 constexpr size_t kMaxDescriptorsPerPoint = 3;
 constexpr size_t kMinimumInliers = 8;
 constexpr double kCoverageRadius = 0.09;
@@ -159,9 +171,13 @@ std::shared_ptr<ceres::ReprojectionError2dBase> makeError(
 AlignedVector<Observation> findMatches(const MultiFrame& frame,
                                       const TrackingSnapshot& snapshot,
                                       const State& predicted, const FrontendParameters& params,
-                                      const std::map<uint64_t, LandmarkId>& bindings) {
+                                      const std::map<uint64_t, LandmarkId>& bindings,
+                                      double searchRadiusPixels) {
   AlignedVector<Observation> proposals;
   const double threshold = params.matching_threshold;
+  const double searchRadiusSq = searchRadiusPixels * searchRadiusPixels;
+  const size_t maxCandidates = searchRadiusPixels > kSearchRadiusPixels
+      ? kMaxRecoveryCandidatesPerProjection : kMaxCandidatesPerProjection;
   std::map<LandmarkId, size_t> pointIndices;
   if (params.use_temporal_tracking)
     for (size_t i = 0; i < snapshot.points.size(); ++i) pointIndices.emplace(snapshot.points[i].id, i);
@@ -186,7 +202,7 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
             || pixel.y() >= geometry->imageHeight()
             || !frame.getKeypointSize(camera, k, size) || !std::isfinite(size) || size <= 0
             || !project(snapshot.cameras, predicted.T_WS, camera, snapshot.points[point->second].point, &projection)
-            || (pixel - projection).norm() > kSearchRadiusPixels) continue;
+            || (pixel - projection).squaredNorm() > searchRadiusSq) continue;
         Observation observation;
         observation.camera = camera; observation.keypoint = k; observation.point = point->second;
         observation.pixel = pixel; observation.information = 64.0 / (size * size);
@@ -220,21 +236,21 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
           || std::abs(point.point.w()) < 1.0e-12) continue;
       Eigen::Vector2d projection;
       if (!project(snapshot.cameras, predicted.T_WS, camera, point.point, &projection)) continue;
-      const int left = int(std::floor((projection.x() - kSearchRadiusPixels) / kGridCellPixels));
-      const int right = int(std::floor((projection.x() + kSearchRadiusPixels) / kGridCellPixels));
-      const int top = int(std::floor((projection.y() - kSearchRadiusPixels) / kGridCellPixels));
-      const int bottom = int(std::floor((projection.y() + kSearchRadiusPixels) / kGridCellPixels));
+      const int left = int(std::floor((projection.x() - searchRadiusPixels) / kGridCellPixels));
+      const int right = int(std::floor((projection.x() + searchRadiusPixels) / kGridCellPixels));
+      const int top = int(std::floor((projection.y() - searchRadiusPixels) / kGridCellPixels));
+      const int bottom = int(std::floor((projection.y() + searchRadiusPixels) / kGridCellPixels));
       unsigned best = 385, second = 385;
       size_t bestIndex = 0, examined = 0;
-      for (int y = top; y <= bottom && examined < kMaxCandidatesPerProjection; ++y) {
-        for (int x = left; x <= right && examined < kMaxCandidatesPerProjection; ++x) {
+      for (int y = top; y <= bottom && examined < maxCandidates; ++y) {
+        for (int x = left; x <= right && examined < maxCandidates; ++x) {
           const auto cell = grid.find(std::make_pair(x, y));
           if (cell == grid.end()) continue;
           for (const size_t keypoint : cell->second) {
-            if (++examined > kMaxCandidatesPerProjection) break;
+            if (++examined > maxCandidates) break;
             Eigen::Vector2d pixel;
             frame.getKeypoint(camera, keypoint, pixel);
-            if ((pixel - projection).squaredNorm() > kSearchRadiusPixels * kSearchRadiusPixels)
+            if ((pixel - projection).squaredNorm() > searchRadiusSq)
               continue;
             const auto* descriptor = frame.keypointDescriptor(camera, keypoint);
             unsigned distance = 385;
@@ -279,6 +295,99 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
   }
   return matches;
 }
+
+double estimateAngularThreshold(const cameras::NCameraSystem& cameras, double pixels) {
+  double maxRadPerPixel = 0.0;
+  for (size_t c = 0; c < cameras.numCameras(); ++c) {
+    if (!cameras.cameraType(c).isUsed) continue;
+    const auto geometry = cameras.cameraGeometry(c);
+    if (!geometry) continue;
+    const Eigen::Vector2d center(0.5 * double(geometry->imageWidth()),
+                                 0.5 * double(geometry->imageHeight()));
+    Eigen::Vector3d r0, r1;
+    if (geometry->backProject(center, &r0)
+        && geometry->backProject(center + Eigen::Vector2d(1.0, 0.0), &r1)
+        && r0.allFinite() && r1.allFinite()
+        && r0.norm() > 1.0e-12 && r1.norm() > 1.0e-12) {
+      const double cosAngle = std::max(-1.0, std::min(1.0, r0.normalized().dot(r1.normalized())));
+      maxRadPerPixel = std::max(maxRadPerPixel, std::acos(cosAngle));
+    }
+  }
+  const double angle = std::max(0.002, std::min(0.05,
+      pixels * (maxRadPerPixel > 1.0e-6 ? maxRadPerPixel : 1.0 / 500.0)));
+  return 1.0 - std::cos(angle);
+}
+
+bool ransacPoseRecovery(const MultiFrame& frame,
+                        const TrackingSnapshot& snapshot,
+                        const AlignedVector<Observation>& observations,
+                        kinematics::Transformation* poseOut,
+                        std::vector<bool>* inliersOut) {
+  if (!poseOut || !inliersOut || observations.size() < kMinimumInliers) return false;
+  opengv::bearingVectors_t bearings;
+  opengv::points_t points;
+  std::vector<int> camCorrespondences;
+  std::vector<size_t> obsIndices;
+  bearings.reserve(observations.size());
+  points.reserve(observations.size());
+  camCorrespondences.reserve(observations.size());
+  obsIndices.reserve(observations.size());
+
+  opengv::translations_t camOffsets;
+  opengv::rotations_t camRotations;
+  camOffsets.reserve(snapshot.cameras.numCameras());
+  camRotations.reserve(snapshot.cameras.numCameras());
+  for (size_t c = 0; c < snapshot.cameras.numCameras(); ++c) {
+    camOffsets.push_back(snapshot.cameras.T_SC(c)->r());
+    camRotations.push_back(snapshot.cameras.T_SC(c)->C());
+  }
+
+  for (size_t i = 0; i < observations.size(); ++i) {
+    const auto& obs = observations[i];
+    const auto& pt = snapshot.points[obs.point].point;
+    if (!pt.allFinite() || std::abs(pt.w()) < 1.0e-12) continue;
+    Eigen::Vector3d bearing;
+    if (!frame.getBackProjection(obs.camera, obs.keypoint, bearing)) {
+      if (!snapshot.cameras.cameraGeometry(obs.camera)->backProject(obs.pixel, &bearing))
+        continue;
+    }
+    if (!bearing.allFinite() || bearing.norm() < 1.0e-12) continue;
+    bearings.push_back(bearing.normalized());
+    points.push_back(pt.head<3>() / pt.w());
+    camCorrespondences.push_back(int(obs.camera));
+    obsIndices.push_back(i);
+  }
+  if (obsIndices.size() < kMinimumInliers) return false;
+
+  opengv::absolute_pose::NoncentralAbsoluteAdapter adapter(
+      bearings, camCorrespondences, points, camOffsets, camRotations);
+  using Problem = opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem;
+  opengv::sac::Ransac<Problem> ransac;
+  ransac.sac_model_ = std::make_shared<Problem>(adapter, Problem::GP3P, false);
+  ransac.threshold_ = estimateAngularThreshold(snapshot.cameras, 6.0);
+  ransac.max_iterations_ = 60;
+  if (!ransac.computeModel(0)) return false;
+
+  const size_t numInliers = ransac.inliers_.size();
+  if (numInliers < kMinimumInliers) return false;
+  const double ratio = double(numInliers) / double(obsIndices.size());
+  if (!((numInliers >= 10 && ratio > 0.5) || (numInliers >= 20 && ratio > 0.3)))
+    return false;
+
+  Eigen::Matrix4d T_WS_mat = Eigen::Matrix4d::Identity();
+  T_WS_mat.topLeftCorner<3, 4>() = ransac.model_coefficients_;
+  const kinematics::Transformation T_WS(T_WS_mat);
+  if (!T_WS.T().allFinite()) return false;
+
+  inliersOut->assign(observations.size(), false);
+  for (int idx : ransac.inliers_) {
+    if (idx >= 0 && size_t(idx) < obsIndices.size()) {
+      (*inliersOut)[obsIndices[size_t(idx)]] = true;
+    }
+  }
+  *poseOut = T_WS;
+  return true;
+}
 }  // namespace
 
 TrackingFrontend::TrackingFrontend(const ViParameters& params) : params_(params) {}
@@ -292,6 +401,7 @@ bool TrackingFrontend::selectFeedback(const Time& timestamp,
       // as a watermark so a delayed valid snapshot cannot resurrect the old map.
       feedback_ = std::move(feedback);
       haveAcceptedKeyframe_ = false;
+      lastTrackValid_ = true;
       trackLandmarks_.clear();
       acceptedKeyframe_ = emptyState(Time(0));
     } else if (feedback->state.timestamp <= timestamp && finiteState(feedback->state)
@@ -400,79 +510,174 @@ TrackingFrontend::Result TrackingFrontend::track(
   lastTrackedTime_ = frame->timestamp();
   haveTrackedFrame_ = true;
   if (!feedback_->initialized || feedback_->points.empty()
-      || feedback_->cameras.numCameras() != frame->numFrames()) return result;
+      || feedback_->cameras.numCameras() != frame->numFrames()) {
+    lastTrackValid_ = false;
+    return result;
+  }
 
-  const auto observations = findMatches(*frame, *feedback_, result.state,
-      params_.frontend, trackLandmarks_);
+  // Widen the search window under high feedback lag or after a lost frame so
+  // IMU extrapolation drift beyond 30 px does not lock tracking at zero inliers.
+  const double feedbackLagSec = std::max(0.0, (frame->timestamp() - feedback_->state.timestamp).toSec());
+  double searchRadius = kSearchRadiusPixels;
+  if (feedbackLagSec > kFeedbackLagWidenThresholdSec) {
+    searchRadius = std::min(kMaxRecoverySearchRadiusPixels,
+        kSearchRadiusPixels + 150.0 * (feedbackLagSec - kFeedbackLagWidenThresholdSec));
+  }
+  if (!lastTrackValid_) {
+    searchRadius = std::max(searchRadius, kLostSearchRadiusPixels);
+  }
+
+  auto observations = findMatches(*frame, *feedback_, result.state,
+      params_.frontend, trackLandmarks_, searchRadius);
+  if (observations.size() < kMinimumInliers && searchRadius < kMaxRecoverySearchRadiusPixels) {
+    searchRadius = kMaxRecoverySearchRadiusPixels;
+    observations = findMatches(*frame, *feedback_, result.state,
+        params_.frontend, trackLandmarks_, searchRadius);
+  }
   result.matches = observations.size();
-  if (observations.size() < kMinimumInliers) return result;
-
-  ceres::PoseManifold poseManifold;
-  ::ceres::CauchyLoss loss(3.0);
-  ceres::PoseParameterBlock pose(result.state.T_WS, frame->id());
-  std::vector<std::shared_ptr<ceres::PoseParameterBlock>> extrinsics;
-  std::map<size_t, std::shared_ptr<ceres::HomogeneousPointParameterBlock>> landmarks;
-  std::vector<std::shared_ptr<ceres::ReprojectionError2dBase>> errors;
-  ::ceres::Problem::Options options;
-  options.manifold_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
-  options.loss_function_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
-  options.cost_function_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
-  ::ceres::Problem problem(options);
-  problem.AddParameterBlock(pose.parameters(), 7, &poseManifold);
-  for (size_t camera = 0; camera < frame->numFrames(); ++camera) {
-    auto extrinsic = std::make_shared<ceres::PoseParameterBlock>(
-        *feedback_->cameras.T_SC(camera), camera + 1);
-    problem.AddParameterBlock(extrinsic->parameters(), 7, &poseManifold);
-    problem.SetParameterBlockConstant(extrinsic->parameters());
-    extrinsics.push_back(std::move(extrinsic));
+  if (observations.size() < kMinimumInliers) {
+    lastTrackValid_ = false;
+    return result;
   }
+
+  double initReprojSum = 0.0;
+  size_t initReprojCount = 0;
   for (const auto& observation : observations) {
-    auto error = makeError(feedback_->cameras, observation);
-    if (!error) return result;
-    auto& landmark = landmarks[observation.point];
-    if (!landmark) {
-      landmark = std::make_shared<ceres::HomogeneousPointParameterBlock>(
-          feedback_->points[observation.point].point,
-          feedback_->points[observation.point].id.value());
-      problem.AddParameterBlock(landmark->parameters(), 4);
-      problem.SetParameterBlockConstant(landmark->parameters());
-    }
-    problem.AddResidualBlock(error.get(), &loss, pose.parameters(), landmark->parameters(),
-                             extrinsics[observation.camera]->parameters());
-    errors.push_back(std::move(error));
-  }
-  ::ceres::Solver::Options solverOptions;
-  solverOptions.num_threads = 1;
-  solverOptions.linear_solver_type = ::ceres::DENSE_QR;
-  solverOptions.max_num_iterations = 4;
-  solverOptions.max_solver_time_in_seconds = 0.005;
-  solverOptions.minimizer_progress_to_stdout = false;
-  ::ceres::Solver::Summary summary;
-  ::ceres::Solve(solverOptions, &problem, &summary);
-  if (!summary.IsSolutionUsable() || !pose.estimate().T().allFinite()) return result;
-
-  std::vector<bool> inliers(observations.size(), false);
-  std::set<std::pair<size_t, int>> occupiedCells;
-  for (size_t i = 0; i < observations.size(); ++i) {
-    const auto& observation = observations[i];
     Eigen::Vector2d pixel;
-    if (!project(feedback_->cameras, pose.estimate(), observation.camera,
-                 feedback_->points[observation.point].point, &pixel)
-        || (pixel - observation.pixel).squaredNorm() * observation.information > 9.0) continue;
-    inliers[i] = true;
-    ++result.inliers;
-    const auto geometry = feedback_->cameras.cameraGeometry(observation.camera);
-    const int x = std::min(3, int(4.0 * observation.pixel.x() / geometry->imageWidth()));
-    const int y = std::min(3, int(4.0 * observation.pixel.y() / geometry->imageHeight()));
-    occupiedCells.insert(std::make_pair(observation.camera, 4 * y + x));
+    if (project(feedback_->cameras, result.state.T_WS, observation.camera,
+                feedback_->points[observation.point].point, &pixel)) {
+      initReprojSum += (pixel - observation.pixel).norm();
+      ++initReprojCount;
+    }
   }
-  if (result.inliers < kMinimumInliers || result.inliers * 2 < observations.size()
-      || occupiedCells.size() < 3) return result;
+  const double meanInitReprojError = initReprojCount > 0
+      ? initReprojSum / double(initReprojCount) : 0.0;
+
+  struct SolveOutcome {
+    bool usable = false;
+    kinematics::Transformation pose;
+    std::vector<bool> inliers;
+    size_t inlierCount = 0;
+    std::set<std::pair<size_t, int>> occupiedCells;
+  };
+  const auto solvePose = [&](const kinematics::Transformation& initialPose,
+                             const std::vector<bool>* activeMask,
+                             int maxIterations, double maxSolverTimeSec) {
+    SolveOutcome outcome;
+    ceres::PoseManifold poseManifold;
+    ::ceres::CauchyLoss loss(3.0);
+    ceres::PoseParameterBlock pose(initialPose, frame->id());
+    std::vector<std::shared_ptr<ceres::PoseParameterBlock>> extrinsics;
+    std::map<size_t, std::shared_ptr<ceres::HomogeneousPointParameterBlock>> landmarks;
+    std::vector<std::shared_ptr<ceres::ReprojectionError2dBase>> errors;
+    ::ceres::Problem::Options options;
+    options.manifold_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
+    options.loss_function_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
+    options.cost_function_ownership = ::ceres::Ownership::DO_NOT_TAKE_OWNERSHIP;
+    ::ceres::Problem problem(options);
+    problem.AddParameterBlock(pose.parameters(), 7, &poseManifold);
+    for (size_t camera = 0; camera < frame->numFrames(); ++camera) {
+      auto extrinsic = std::make_shared<ceres::PoseParameterBlock>(
+          *feedback_->cameras.T_SC(camera), camera + 1);
+      problem.AddParameterBlock(extrinsic->parameters(), 7, &poseManifold);
+      problem.SetParameterBlockConstant(extrinsic->parameters());
+      extrinsics.push_back(std::move(extrinsic));
+    }
+    size_t addedResiduals = 0;
+    for (size_t i = 0; i < observations.size(); ++i) {
+      if (activeMask && !(*activeMask)[i]) continue;
+      const auto& observation = observations[i];
+      auto error = makeError(feedback_->cameras, observation);
+      if (!error) return outcome;
+      auto& landmark = landmarks[observation.point];
+      if (!landmark) {
+        landmark = std::make_shared<ceres::HomogeneousPointParameterBlock>(
+            feedback_->points[observation.point].point,
+            feedback_->points[observation.point].id.value());
+        problem.AddParameterBlock(landmark->parameters(), 4);
+        problem.SetParameterBlockConstant(landmark->parameters());
+      }
+      problem.AddResidualBlock(error.get(), &loss, pose.parameters(), landmark->parameters(),
+                               extrinsics[observation.camera]->parameters());
+      errors.push_back(std::move(error));
+      ++addedResiduals;
+    }
+    if (addedResiduals < kMinimumInliers) return outcome;
+    ::ceres::Solver::Options solverOptions;
+    solverOptions.num_threads = 1;
+    solverOptions.linear_solver_type = ::ceres::DENSE_QR;
+    solverOptions.max_num_iterations = maxIterations;
+    solverOptions.max_solver_time_in_seconds = maxSolverTimeSec;
+    solverOptions.minimizer_progress_to_stdout = false;
+    ::ceres::Solver::Summary summary;
+    ::ceres::Solve(solverOptions, &problem, &summary);
+    if (!summary.IsSolutionUsable() || !pose.estimate().T().allFinite()) return outcome;
+
+    outcome.usable = true;
+    outcome.pose = pose.estimate();
+    outcome.inliers.assign(observations.size(), false);
+    for (size_t i = 0; i < observations.size(); ++i) {
+      const auto& observation = observations[i];
+      Eigen::Vector2d pixel;
+      if (!project(feedback_->cameras, outcome.pose, observation.camera,
+                   feedback_->points[observation.point].point, &pixel)
+          || (pixel - observation.pixel).squaredNorm() * observation.information > 9.0) continue;
+      outcome.inliers[i] = true;
+      ++outcome.inlierCount;
+      const auto geometry = feedback_->cameras.cameraGeometry(observation.camera);
+      const int x = std::min(3, int(4.0 * observation.pixel.x() / geometry->imageWidth()));
+      const int y = std::min(3, int(4.0 * observation.pixel.y() / geometry->imageHeight()));
+      outcome.occupiedCells.insert(std::make_pair(observation.camera, 4 * y + x));
+    }
+    return outcome;
+  };
+
+  const auto acceptedOutcome = [&](const SolveOutcome& outcome, bool usedRecovery) {
+    if (!outcome.usable || outcome.inlierCount < kMinimumInliers
+        || outcome.occupiedCells.size() < 3) return false;
+    if (outcome.inlierCount * 2 >= observations.size()) return true;
+    // Widened-window recovery admits more outlier proposals; allow recovery when
+    // GP3P RANSAC + Ceres still achieves strong tight-inlier consensus.
+    return usedRecovery && outcome.inlierCount >= 16
+        && outcome.inlierCount * 3 >= observations.size();
+  };
+
+  const bool recoveryTriggered = !lastTrackValid_ || searchRadius > kSearchRadiusPixels
+      || meanInitReprojError > kLargeReprojErrorPixels;
+  bool usedRansacRecovery = false;
+  SolveOutcome best;
+
+  if (!recoveryTriggered) {
+    best = solvePose(result.state.T_WS, nullptr, 4, 0.005);
+  }
+  if (recoveryTriggered || !acceptedOutcome(best, false)) {
+    kinematics::Transformation ransacPose;
+    std::vector<bool> ransacInliers;
+    if (ransacPoseRecovery(*frame, *feedback_, observations, &ransacPose, &ransacInliers)) {
+      SolveOutcome recovered = solvePose(ransacPose, &ransacInliers, 6, 0.008);
+      if (recovered.usable && recovered.inlierCount > best.inlierCount) {
+        best = std::move(recovered);
+        usedRansacRecovery = true;
+      }
+    } else if (recoveryTriggered) {
+      best = solvePose(result.state.T_WS, nullptr, 6, 0.006);
+    }
+  }
+
+  result.inliers = best.inlierCount;
+  if (!acceptedOutcome(best, usedRansacRecovery)) {
+    lastTrackValid_ = false;
+    return result;
+  }
+
+  const auto& inliers = best.inliers;
+  const auto& occupiedCells = best.occupiedCells;
 
   // Velocity and biases remain the IMU-propagated feedback values. This solve
   // contains no historical poses, inertial factors or mutable map variables.
-  result.state.T_WS = pose.estimate();
+  result.state.T_WS = best.pose;
   result.valid = true;
+  lastTrackValid_ = true;
   const auto imageCoverage = measureImageCoverage(*frame, feedback_->cameras, observations, inliers);
   result.keyframeOverlap = imageCoverage.overlap;
   const double coverage = imageCoverage.activeCameras
@@ -480,13 +685,18 @@ TrackingFrontend::Result TrackingFrontend::track(
   result.tracking.trackingQuality = result.inliers >= 20 && coverage >= 0.3
       ? TrackingQuality::Good : TrackingQuality::Marginal;
   result.requestKeyframe = wantsKeyframe(result.state, result.keyframeOverlap);
+  // Erase outlier bindings first, then restore any track that had an inlier in another camera
+  // (e.g. shared cam0/cam1 track IDs under VINS-style stereo tracking).
   for (size_t i = 0; i < observations.size(); ++i) {
+    if (inliers[i]) continue;
     const auto& observation = observations[i];
     const auto track = frame->featureTrack(observation.camera, observation.keypoint);
-    if (!inliers[i]) {
-      if (track.id) trackLandmarks_.erase(track.id);
-      continue;
-    }
+    if (track.id) trackLandmarks_.erase(track.id);
+  }
+  for (size_t i = 0; i < observations.size(); ++i) {
+    if (!inliers[i]) continue;
+    const auto& observation = observations[i];
+    const auto track = frame->featureTrack(observation.camera, observation.keypoint);
     const auto& point = feedback_->points[observation.point];
     frame->setLandmarkId(observation.camera, observation.keypoint, point.id.value(), observation.association);
     frame->setLandmark(observation.camera, observation.keypoint, point.point, true);
