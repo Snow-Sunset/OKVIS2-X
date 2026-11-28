@@ -22,6 +22,7 @@ struct TrackingMapPoint {
   LandmarkId id;
   Eigen::Vector4d point = Eigen::Vector4d::Zero();
   std::vector<std::array<uint8_t, 48>> descriptors;
+  std::vector<std::array<float, 256>> floatDescriptors;
 };
 
 /// Published atomically by the backend, then immutable for its entire lifetime.

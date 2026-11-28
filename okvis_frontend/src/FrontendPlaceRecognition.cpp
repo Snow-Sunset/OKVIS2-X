@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "PlaceRecognitionDb.hpp"
+#include <okvis/DescriptorMatching.hpp>
+#include <algorithm>
 #include <condition_variable>
 #include <cstring>
 #include <glog/logging.h>
@@ -110,11 +112,83 @@ class Frontend::PlaceRecognition {
       if (blocked != unavailable_.end() && blocked->second < request.sequence)
         unavailable_.erase(blocked);
     }
-    std::vector<std::vector<uchar>> features;
-    features.reserve(request.query->numKeypoints());
     AlignedVector<kinematics::Transformation> extrinsics;
     for (size_t im = 0; im < request.query->numFrames(); ++im) {
       extrinsics.push_back(*request.query->T_SC(im));
+    }
+
+    const bool useHfNet = request.params.frontend.use_hfnet ||
+                          (request.query->numFrames() > 0 && request.query->hasFloatDescriptors(0));
+    if (useHfNet) {
+      if (!request.params.estimator.do_loop_closures) return;
+      std::vector<float> globalDesc = request.query->globalDescriptor(0);
+      if (globalDesc.empty() && owner_.hfNetExtractor_ && owner_.hfNetExtractor_->hasGlobalEngine()
+          && !request.query->image(0).empty()) {
+        owner_.hfNetExtractor_->extractGlobal(request.query->image(0), globalDesc);
+      }
+      if (globalDesc.empty()) return;
+
+      const auto queryStart = std::chrono::steady_clock::now();
+      std::vector<std::pair<StateId, double>> candidates;
+      candidates.reserve(globalDatabase_.size());
+      for (const auto& entry : globalDatabase_) {
+        if (entry.first == StateId(request.query->id())) continue;
+        if (entry.second.size() != globalDesc.size()) continue;
+        const double sim = double(hfnetCosineSimilarity(
+            globalDesc.data(), entry.second.data(), globalDesc.size()));
+        if (sim >= request.params.frontend.hfnet_loop_threshold) {
+          candidates.emplace_back(entry.first, sim);
+        }
+      }
+      std::sort(candidates.begin(), candidates.end(),
+                [](const auto& a, const auto& b) { return a.second > b.second; });
+      const double queryMs = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - queryStart).count();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        statistics_.queryMaxMs = std::max(statistics_.queryMaxMs, queryMs);
+      }
+
+      size_t attempts = 0;
+      const size_t maxAttempts = std::max<size_t>(10, globalDatabase_.size() / 20);
+      for (const auto& candidate : candidates) {
+        if (attempts >= maxAttempts) break;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (unavailable_.count(candidate.first)) continue;
+        }
+        const auto reference = history_.find(candidate.first);
+        if (reference == history_.end()) continue;
+        ++attempts;
+        VerifiedPlace result;
+        result.queryId = StateId(request.query->id());
+        result.candidateId = candidate.first;
+        result.component = -1;
+        result.score = candidate.second;
+        const auto verificationStart = std::chrono::steady_clock::now();
+        const bool verified = owner_.verifyPlaceRecognitionSnapshot(
+            request.params, request.query, reference->second,
+            extrinsics, request.params.frontend.hfnet_matching_threshold,
+            result.relativePose, result.information, 10, false);
+        const double verificationMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - verificationStart).count();
+        std::lock_guard<std::mutex> lock(mutex_);
+        statistics_.verificationMaxMs = std::max(statistics_.verificationMaxMs, verificationMs);
+        if (!verified) continue;
+        if (results_.size() == kMaxResults) results_.erase(results_.begin());
+        results_.push_back(std::move(result));
+        ++statistics_.verified;
+        break;
+      }
+
+      // Query before insertion: a keyframe can never retrieve itself.
+      globalDatabase_.emplace_back(StateId(request.query->id()), std::move(globalDesc));
+      return;
+    }
+
+    std::vector<std::vector<uchar>> features;
+    features.reserve(request.query->numKeypoints());
+    for (size_t im = 0; im < request.query->numFrames(); ++im) {
       for (size_t k = 0; k < request.query->numKeypoints(im); ++k) {
         const auto descriptor = request.query->keypointDescriptor(im, k);
         features.emplace_back(descriptor, descriptor + 48);
@@ -178,6 +252,7 @@ class Frontend::PlaceRecognition {
   std::deque<Request> requests_;
   AlignedVector<VerifiedPlace> results_;
   std::map<StateId, MultiFramePtr> history_;
+  std::vector<std::pair<StateId, std::vector<float>>> globalDatabase_;
   std::vector<std::map<StateId, MultiFramePtr>> components_;
   PlaceRecognitionStatistics statistics_;
   bool stopping_ = false;
@@ -195,13 +270,22 @@ MultiFramePtr Frontend::snapshotPlaceRecognitionFrame(const MultiFrame& source, 
     snapshot->setExtrinsics(im, *source.T_SC(im));
     snapshot->setGeometry(im, source.geometry(im));
     std::vector<cv::KeyPoint> keypoints(source.numKeypoints(im));
-    cv::Mat descriptors(int(keypoints.size()), 48, CV_8UC1);
+    const bool isFloat = source.hasFloatDescriptors(im);
+    const size_t rowBytes = descriptorRowBytes(isFloat);
+    cv::Mat descriptors(int(keypoints.size()), descriptorMatCols(isFloat),
+                        descriptorMatType(isFloat));
     for (size_t k = 0; k < keypoints.size(); ++k) {
       source.getCvKeypoint(im, k, keypoints[k]);
-      std::memcpy(descriptors.ptr(int(k)), source.keypointDescriptor(im, k), 48);
+      std::memcpy(descriptors.ptr(int(k)), source.keypointDescriptor(im, k), rowBytes);
     }
     snapshot->resetKeypoints(im, keypoints);
     snapshot->resetDescriptors(im, descriptors);
+    if (!source.globalDescriptor(im).empty()) {
+      snapshot->setGlobalDescriptor(source.globalDescriptor(im), im);
+    } else if (isFloat && !landmarks && im == 0 && !source.image(0).empty()) {
+      // Background PlaceRecognition worker extracts 4096-D NetVLAD global descriptor from cam0.
+      snapshot->setImage(0, source.image(0).clone());
+    }
     snapshot->computeBackProjections(im);
     if (!landmarks) continue;
     for (size_t k = 0; k < keypoints.size(); ++k) {

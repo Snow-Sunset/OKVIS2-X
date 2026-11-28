@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <okvis/TemporalFeatureTracker.hpp>
+#include <okvis/DescriptorMatching.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -218,6 +219,7 @@ void TemporalFeatureTracker::reset() {
   pendingImage_.release();
   pendingPyramid_.clear();
   previousKeypoints_.clear();
+  previousDescriptors_.release();
   previousTracks_.clear();
   trackPoints_.clear();
 }
@@ -408,6 +410,120 @@ std::vector<FeatureTrack> TemporalFeatureTracker::commit(
   }
   trackPoints_.swap(alive);
   return tracks;
+}
+
+std::vector<FeatureTrack> TemporalFeatureTracker::trackByDescriptors(
+    const cv::Mat& image, const Time& timestamp,
+    const std::vector<cv::KeyPoint>& currentKeypoints,
+    const cv::Mat& currentDescriptors,
+    double maxL2Distance,
+    const Predictor& predictor) {
+  if (!previousImage_.empty() && (image.size() != previousImage_.size()
+      || timestamp <= previousTime_
+      || (timestamp - previousTime_).toSec() > parameters_.track_max_gap)) {
+    reset();
+  }
+
+  std::vector<FeatureTrack> tracks(currentKeypoints.size());
+  std::vector<cv::KeyPoint> matchedVis;
+
+  if (!previousImage_.empty() && !previousKeypoints_.empty() &&
+      isHfNetDescriptorMat(previousDescriptors_) &&
+      isHfNetDescriptorMat(currentDescriptors) &&
+      !currentKeypoints.empty()) {
+    std::vector<cv::Point2f> predictedPts;
+    predictedPts.reserve(previousKeypoints_.size());
+    bool anyPredicted = false;
+    for (size_t i = 0; i < previousKeypoints_.size(); ++i) {
+      cv::Point2f pt = previousKeypoints_[i].pt;
+      if (predictor && i < previousTracks_.size()) {
+        const auto found = trackPoints_.find(previousTracks_[i].id);
+        cv::Point2f proj;
+        if (found != trackPoints_.end() && predictor(found->second, &proj) && inImage(proj, image)) {
+          pt = proj;
+          anyPredicted = true;
+        }
+      }
+      predictedPts.push_back(pt);
+    }
+
+    // Spatial gate speeds up matching and rejects repetitive-texture mismatches;
+    // fall back to unconstrained mutual-NN if rapid motion moves features outside 150 px.
+    constexpr float kTemporalSearchRadiusPx = 150.0f;
+    auto matches = matchHfNetDescriptors(
+        previousDescriptors_, currentDescriptors, float(maxL2Distance), 0.85f,
+        &predictedPts, &currentKeypoints, kTemporalSearchRadiusPx);
+    if (matches.size() < 15 && !anyPredicted) {
+      matches = matchHfNetDescriptors(
+          previousDescriptors_, currentDescriptors, float(maxL2Distance), 0.85f);
+    }
+
+    matchedVis.reserve(matches.size());
+    for (const auto& m : matches) {
+      if (m.queryIdx < 0 || size_t(m.queryIdx) >= previousTracks_.size() ||
+          m.trainIdx < 0 || size_t(m.trainIdx) >= tracks.size()) continue;
+      FeatureTrack track = previousTracks_[size_t(m.queryIdx)];
+      if (track.length != std::numeric_limits<uint32_t>::max()) ++track.length;
+      track.association = FeatureAssociation::None;
+      tracks[size_t(m.trainIdx)] = track;
+
+      cv::KeyPoint visKp = currentKeypoints[size_t(m.trainIdx)];
+      visKp.class_id = m.queryIdx;
+      matchedVis.push_back(visKp);
+    }
+    showTemporalMatches(previousImage_, previousKeypoints_, previousTracks_,
+                        image, matchedVis, cameraIndex_, parameters_.display_temporal_matches);
+  }
+
+  for (auto& track : tracks) {
+    if (track.id == 0) {
+      track.id = nextTrackId.fetch_add(1);
+      track.length = 1;
+      track.association = FeatureAssociation::None;
+    }
+  }
+
+  previousImage_ = image;
+  previousPyramid_.clear();
+  pendingImage_.release();
+  pendingPyramid_.clear();
+  previousTime_ = timestamp;
+  previousKeypoints_ = currentKeypoints;
+  previousDescriptors_ = currentDescriptors.clone();
+  previousTracks_ = tracks;
+
+  std::map<uint64_t, Eigen::Vector3d> alive;
+  for (const auto& track : tracks) {
+    const auto point = trackPoints_.find(track.id);
+    if (point != trackPoints_.end()) alive.emplace(*point);
+  }
+  trackPoints_.swap(alive);
+  return tracks;
+}
+
+std::vector<int> TemporalFeatureTracker::matchStereoDescriptors(
+    const std::vector<cv::KeyPoint>& leftKeypoints,
+    const cv::Mat& leftDescriptors,
+    const std::vector<cv::KeyPoint>& rightKeypoints,
+    const cv::Mat& rightDescriptors,
+    double maxL2Distance) {
+  std::vector<int> rightToLeft(rightKeypoints.size(), -1);
+  if (leftKeypoints.empty() || rightKeypoints.empty() ||
+      !isHfNetDescriptorMat(leftDescriptors) || !isHfNetDescriptorMat(rightDescriptors)) {
+    return rightToLeft;
+  }
+  // Vertical band (|dy| <= 64 px) rejects cross-row false matches on horizontal stereo rigs
+  // while leaving generous margin for slight stereo pitch / lens distortion.
+  constexpr float kStereoMaxVerticalDiffPx = 64.0f;
+  const auto matches = matchHfNetDescriptors(
+      leftDescriptors, rightDescriptors, float(maxL2Distance), 0.85f,
+      nullptr, &rightKeypoints, 0.0f, &leftKeypoints, kStereoMaxVerticalDiffPx);
+  for (const auto& m : matches) {
+    if (m.queryIdx >= 0 && m.trainIdx >= 0 && size_t(m.trainIdx) < rightToLeft.size()) {
+      rightToLeft[size_t(m.trainIdx)] = m.queryIdx;
+    }
+  }
+  return rightToLeft;
 }
 
 }  // namespace okvis

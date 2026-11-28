@@ -228,6 +228,13 @@ class MultiFrame
   inline const unsigned char * keypointDescriptor(size_t cameraIdx,
                                                   size_t keypointIdx) const;
 
+  inline const cv::Mat & descriptors(size_t cameraIdx) const;
+  inline bool hasFloatDescriptors(size_t cameraIdx) const;
+  inline const float * keypointFloatDescriptor(size_t cameraIdx,
+                                               size_t keypointIdx) const;
+  inline const std::vector<float> & globalDescriptor(size_t cameraIdx = 0) const;
+  inline void setGlobalDescriptor(std::vector<float> descriptor, size_t cameraIdx = 0);
+
   /// \brief Set the landmark ID
   /// @param[in] cameraIdx The camera index.
   /// @param[in] keypointIdx The requested keypoint's index.

@@ -26,6 +26,7 @@
 #include <okvis/ViFrontendInterface.hpp>
 #include <okvis/ViSlamBackend.hpp>
 #include <okvis/assert_macros.hpp>
+#include <okvis/HfNetExtractor.hpp>
 #include <okvis/timing/Timer.hpp>
 #include <okvis/TemporalFeatureTracker.hpp>
 #include <thread>
@@ -575,6 +576,7 @@ private:
 
   FrontendParameters temporalParameters_{};
   std::vector<std::unique_ptr<TemporalFeatureTracker>> temporalTrackers_;
+  std::shared_ptr<HfNetExtractor> hfNetExtractor_;
 
   /// Camera-aware BRISK setup for one camera. Caller holds featureDetectorMutexes_[cameraIndex].
   void prepareExtractor(size_t cameraIndex, const std::shared_ptr<okvis::MultiFrame>& frameOut,

@@ -88,6 +88,7 @@
 #include <opengv/sac_problems/relative_pose/FrameRotationOnlySacProblem.hpp>
 
 #include <okvis/internal/Network.hpp>
+#include <okvis/DescriptorMatching.hpp>
 #include <okvis/TemporalMatching.hpp>
 
 /// \brief okvis Main namespace of this package.
@@ -154,6 +155,25 @@ void Frontend::configureTemporalTracking(const FrontendParameters& parameters) {
   temporalTrackers_.clear();
   for (size_t i = 0; i < numCameras_; ++i)
     temporalTrackers_.emplace_back(new TemporalFeatureTracker(parameters, i));
+
+  if (parameters.use_hfnet) {
+    HfNetConfig cfg;
+    cfg.localEnginePath = parameters.hfnet_local_engine;
+    cfg.globalEnginePath = parameters.hfnet_global_engine;
+    cfg.inputWidth = parameters.hfnet_input_width;
+    cfg.inputHeight = parameters.hfnet_input_height;
+    cfg.keypointThreshold = float(parameters.hfnet_keypoint_threshold);
+    cfg.nmsRadius = parameters.hfnet_nms_radius;
+    hfNetExtractor_ = std::make_shared<HfNetExtractor>(cfg);
+    if (!HfNetExtractor::isCompiledWithTensorRT()) {
+      LOG(ERROR) << "use_hfnet=true requested, but OKVIS2-X was built without -DUSE_HFNET=ON (TensorRT).";
+    } else {
+      LOG(INFO) << "HFNet configured: localEngine=" << (hfNetExtractor_->hasLocalEngine() ? "ready" : "missing")
+                << ", globalEngine=" << (hfNetExtractor_->hasGlobalEngine() ? "ready" : "missing");
+    }
+  } else {
+    hfNetExtractor_.reset();
+  }
 }
 
 bool Frontend::loadComponent(std::string filename,
@@ -388,6 +408,104 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
   if (stereo && cameraIndex == 1) return true;
 
   std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[cameraIndex]);
+
+  if (temporalParameters_.use_hfnet) {
+    OKVIS_ASSERT_TRUE(Exception, hfNetExtractor_ && hfNetExtractor_->hasLocalEngine(),
+                      "use_hfnet=true but HFNet local TensorRT engine is not loaded. "
+                      "Build with -DUSE_HFNET=ON and set frontend_parameters.hfnet_local_engine.")
+    const auto tStart = std::chrono::steady_clock::now();
+    const bool useTemporal = temporalParameters_.use_temporal_tracking && !temporalTrackers_.empty();
+    const bool runStereoWithCam0 = useTemporal && stereo && cameraIndex == 0;
+    const auto& image = frameOut->image(cameraIndex);
+
+    std::vector<cv::KeyPoint> keys0;
+    cv::Mat descs0;
+    hfNetExtractor_->extractLocal(image, int(briskDetectionMaximumKeypoints_),
+                                  float(temporalParameters_.track_min_distance), keys0, descs0);
+    const auto tExtract0 = std::chrono::steady_clock::now();
+    frameOut->resetKeypoints(cameraIndex, keys0);
+    frameOut->resetDescriptors(cameraIndex, descs0);
+    frameOut->computeBackProjections(cameraIndex);
+
+    std::vector<FeatureTrack> cam0Tracks;
+    size_t tracked0Count = 0;
+    if (useTemporal) {
+      const auto geometry = frameOut->geometry(cameraIndex);
+      const kinematics::Transformation T_CW = T_WC.inverse();
+      TemporalFeatureTracker::Predictor predictor;
+      if (temporalParameters_.track_use_prediction) {
+        predictor = [&](const Eigen::Vector3d& p_W, cv::Point2f* pixel) {
+          Eigen::Vector4d hp_W;
+          hp_W << p_W, 1.0;
+          const Eigen::Vector4d hp_C = T_CW * hp_W;
+          if (hp_C[2] <= 0.0) return false;
+          Eigen::Vector2d projection;
+          if (geometry->projectHomogeneous(hp_C, &projection) != cameras::ProjectionStatus::Successful
+              || !projection.allFinite()) return false;
+          *pixel = cv::Point2f(float(projection.x()), float(projection.y()));
+          return true;
+        };
+      }
+      cam0Tracks = temporalTrackers_[cameraIndex]->trackByDescriptors(
+          image, frameOut->timestamp(), keys0, descs0,
+          temporalParameters_.hfnet_matching_threshold, predictor);
+      for (size_t k = 0; k < cam0Tracks.size(); ++k) {
+        frameOut->setFeatureTrack(cameraIndex, k, cam0Tracks[k]);
+        if (cam0Tracks[k].length > 1) ++tracked0Count;
+      }
+    }
+    const auto tTrack0 = std::chrono::steady_clock::now();
+
+    size_t keys1Count = 0;
+    size_t stereoMatchedCount = 0;
+    auto tExtract1 = tTrack0;
+    auto tStereoMatch = tTrack0;
+    if (runStereoWithCam0) {
+      std::lock_guard<std::mutex> rightLock(*featureDetectorMutexes_[1]);
+      temporalTrackers_[1]->reset();
+      std::vector<cv::KeyPoint> keys1;
+      cv::Mat descs1;
+      hfNetExtractor_->extractLocal(frameOut->image(1), int(briskDetectionMaximumKeypoints_),
+                                    float(temporalParameters_.track_min_distance), keys1, descs1);
+      tExtract1 = std::chrono::steady_clock::now();
+      keys1Count = keys1.size();
+      frameOut->resetKeypoints(1, keys1);
+      frameOut->resetDescriptors(1, descs1);
+      const std::vector<int> rightToLeft = TemporalFeatureTracker::matchStereoDescriptors(
+          keys0, descs0, keys1, descs1, temporalParameters_.hfnet_matching_threshold);
+      tStereoMatch = std::chrono::steady_clock::now();
+      for (size_t k1 = 0; k1 < rightToLeft.size(); ++k1) {
+        const int k0 = rightToLeft[k1];
+        if (k0 >= 0 && size_t(k0) < cam0Tracks.size()) {
+          FeatureTrack track = cam0Tracks[size_t(k0)];
+          track.association = FeatureAssociation::None;
+          frameOut->setFeatureTrack(1, k1, track);
+          ++stereoMatchedCount;
+        }
+      }
+      frameOut->computeBackProjections(1);
+    }
+    if (cameraIndex == 0) {
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      LOG_EVERY_N(INFO, 50) << "HFNet frontend: kpts0=" << keys0.size()
+                            << " tracked0=" << tracked0Count
+                            << " kpts1=" << keys1Count
+                            << " stereo_matched=" << stereoMatchedCount
+                            << " | extract0=" << ms(tStart, tExtract0) << "ms"
+                            << " track0=" << ms(tExtract0, tTrack0) << "ms"
+                            << " extract1=" << ms(tTrack0, tExtract1) << "ms"
+                            << " stereo_match=" << ms(tExtract1, tStereoMatch) << "ms"
+                            << " total=" << ms(tStart, std::chrono::steady_clock::now()) << "ms";
+    }
+#ifdef OKVIS_USE_NN
+    frameOut->setNetwork(cameraIndex, networks_[cameraIndex]);
+    if (runStereoWithCam0) frameOut->setNetwork(1, networks_[1]);
+#endif
+    return true;
+  }
+
   prepareExtractor(cameraIndex, frameOut, T_WC);
 
   // Preserve long image tracks first, then replenish outside their circular masks.
@@ -635,6 +753,11 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
   }
 
   // match
+  const bool useFloatDesc = framesInOut->numFrames() > 0 && oldFrame->numFrames() > 0 &&
+                            framesInOut->hasFloatDescriptors(0) && oldFrame->hasFloatDescriptors(0);
+  const double effThreshold = descriptorMatchThreshold(
+      matchingThreshold, params.frontend.hfnet_matching_threshold, useFloatDesc);
+  const size_t rowBytes = descriptorRowBytes(useFloatDesc);
   for (auto iter = landmarks.begin(); iter != landmarks.end(); ++iter) {
     for (size_t im = 0; im < params.nCameraSystem.numCameras(); ++im) {
 
@@ -644,11 +767,11 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
       
       const uchar *ddata = framesInOut->keypointDescriptor(im, 0);
       const size_t K = framesInOut->numKeypoints(im);
-      uint32_t distMin = matchingThreshold;
+      double distMin = effThreshold;
       size_t kMin = 0;
       for (const unsigned char* oldDescripor : descriptors.at(iter->first)) {
         for (size_t k = 0; k < K; ++k) {
-          const uint32_t dist = brisk::Hamming::PopcntofXORed(ddata + 48 * k, oldDescripor, 3);
+          const double dist = descriptorMatchMetric(ddata + rowBytes * k, oldDescripor, useFloatDesc);
           if (dist < distMin) {
             distMin = dist;
             kMin = k;
@@ -656,7 +779,7 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
         }
       }
       // now get best match
-      if (distMin < matchingThreshold) {
+      if (distMin < effThreshold) {
         ctr++;
         const KeypointIdentifier kid(framesInOut->id(), im, kMin);
         points[iter->first.value()] = iter->second;
@@ -708,48 +831,50 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
     inliers.at(size_t(ransac.inliers_.at(i))) = true;
   }
 
-  // check distinciveness of survived matches
-  float sum = 0.0;
-  for (size_t im = 0; im < numCameras_; ++im) {
-    Eigen::Matrix<float, Eigen::Dynamic, 48 * 8> descriptorMatrix(ransac.inliers_.size(), 48 * 8);
-    int inlierCtr = 0;
-    int ctr2 = 0;
-    for (const auto &match : matches) {
-      if (match.first.cameraIndex != im) {
-        ctr2++;
-        continue;
-      }
-      const uchar *desc = framesInOut->keypointDescriptor(match.first.cameraIndex,
-                                                          match.first.keypointIndex);
-      if (inliers[ctr2]) {
-        for (size_t b = 0; b < 48; b++) {
-          for (size_t c = 0; c < 8; c++) {
-            if (desc[b] & (1 << c)) {
-              descriptorMatrix(inlierCtr, b * 8 + c) = 1.0;
-            } else {
-              descriptorMatrix(inlierCtr, b * 8 + c) = 0.0;
+  // check distinciveness of survived matches (BRISK binary bit variance check)
+  if (!useFloatDesc) {
+    float sum = 0.0;
+    for (size_t im = 0; im < numCameras_; ++im) {
+      Eigen::Matrix<float, Eigen::Dynamic, 48 * 8> descriptorMatrix(ransac.inliers_.size(), 48 * 8);
+      int inlierCtr = 0;
+      int ctr2 = 0;
+      for (const auto &match : matches) {
+        if (match.first.cameraIndex != im) {
+          ctr2++;
+          continue;
+        }
+        const uchar *desc = framesInOut->keypointDescriptor(match.first.cameraIndex,
+                                                            match.first.keypointIndex);
+        if (inliers[ctr2]) {
+          for (size_t b = 0; b < 48; b++) {
+            for (size_t c = 0; c < 8; c++) {
+              if (desc[b] & (1 << c)) {
+                descriptorMatrix(inlierCtr, b * 8 + c) = 1.0;
+              } else {
+                descriptorMatrix(inlierCtr, b * 8 + c) = 0.0;
+              }
             }
           }
+          inlierCtr++;
         }
-        inlierCtr++;
+        ctr2++;
       }
-      ctr2++;
+      if (inlierCtr > 0) {
+        descriptorMatrix.conservativeResize(inlierCtr, 48 * 8);
+        Eigen::Matrix<float, 1, 48 * 8> stdev
+          = ((descriptorMatrix.rowwise() - descriptorMatrix.colwise().mean()).colwise().squaredNorm()
+             / (descriptorMatrix.rows() - 1))
+              .cwiseSqrt();
+        sum += float(inlierCtr) * stdev.sum();
+      }
     }
-    if (inlierCtr > 0) {
-      descriptorMatrix.conservativeResize(inlierCtr, 48 * 8);
-      Eigen::Matrix<float, 1, 48 * 8> stdev
-        = ((descriptorMatrix.rowwise() - descriptorMatrix.colwise().mean()).colwise().squaredNorm()
-           / (descriptorMatrix.rows() - 1))
-            .cwiseSqrt();
-      sum += float(inlierCtr) * stdev.sum();
-    }
-  }
 
-  const float avg = sum / float(ransac.inliers_.size());
-  if (avg < 182.0 && ransac.inliers_.size() < 20) {
-    LOG(INFO) << framesInOut->id() << "->" << oldFrame->id() << " : "
-              << "Rejecting loop closure due to indistincive descriptors (" << avg << ")";
-    return false;
+    const float avg = sum / float(ransac.inliers_.size());
+    if (avg < 182.0 && ransac.inliers_.size() < 20) {
+      LOG(INFO) << framesInOut->id() << "->" << oldFrame->id() << " : "
+                << "Rejecting loop closure due to indistincive descriptors (" << avg << ")";
+      return false;
+    }
   }
 
   // refine
@@ -1666,8 +1791,12 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
 
     // go through all landmarks
     const size_t numDescriptorsToKeep = 3; // use only best 3
+    const bool useFloatDesc = multiFrame->hasFloatDescriptors(im);
+    const size_t descRowBytes = descriptorRowBytes(useFloatDesc);
+    const int descCols = descriptorMatCols(useFloatDesc);
+    const int descType = descriptorMatType(useFloatDesc);
     descriptorPool[im] = cv::Mat(
-        int(numDescriptorsToKeep)*pointMap.size(), 48, CV_8UC1);
+        int(numDescriptorsToKeep) * int(pointMap.size()), descCols, descType);
     uchar* dataPtr = descriptorPool[im].data;
     for(MapPoints::const_iterator it = pointMap.begin(); it != pointMap.end(); ++it) {
       if (linkedLandmarks.count(it->first)) continue;
@@ -1713,7 +1842,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       // obtain map point descriptor, and do some pruning.
       std::vector<double> bestScores(numDescriptorsToKeep, 1.0);
       landmarkToMatch.descriptors = cv::Mat(
-          int(numDescriptorsToKeep), 48, CV_8UC1, dataPtr);
+          int(numDescriptorsToKeep), descCols, descType, dataPtr);
       landmarkToMatch.e_W.resize(3,numDescriptorsToKeep);
       landmarkToMatch.r_W.resize(3,numDescriptorsToKeep);
       landmarkToMatch.kids.reserve(numDescriptorsToKeep);
@@ -1776,9 +1905,9 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
           const MultiFramePtr oldFrame =
               estimator.multiFrame(StateId(kid.frameId));
           std::memcpy(
-              landmarkToMatch.descriptors.data+48*worstIdx,
+              landmarkToMatch.descriptors.data + descRowBytes * worstIdx,
               oldFrame->keypointDescriptor(
-                  kid.cameraIndex, kid.keypointIndex), 48);
+                  kid.cameraIndex, kid.keypointIndex), descRowBytes);
 
           // remember some other stuff for efficiency
           Eigen::Vector3d e_C;
@@ -1794,10 +1923,10 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       }
 
       // crop unused bottom rows / right cols
-      landmarkToMatch.descriptors = landmarkToMatch.descriptors(cv::Rect(0, 0, 48, o + 1));
+      landmarkToMatch.descriptors = landmarkToMatch.descriptors(cv::Rect(0, 0, descCols, int(o + 1)));
       landmarkToMatch.e_W.conservativeResize(3,o + 1);
       landmarkToMatch.r_W.conservativeResize(3,o + 1);
-      dataPtr += (o + 1)*48;
+      dataPtr += (o + 1) * descRowBytes;
 
       if(landmarkToMatch.descriptors.rows==0) {
         // no observations -- weird.
@@ -1818,7 +1947,9 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     TimerSwitchable matchingTimer("2.01.3 Match initialised map points");
     const size_t num_matching_threads = size_t(params.frontend.num_matching_threads);
 
-    std::vector<double> distances(numKeypoints,briskMatchingThreshold_);
+    std::vector<double> distances(
+        numKeypoints,
+        descriptorMatchThreshold(briskMatchingThreshold_, params.frontend.hfnet_matching_threshold, useFloatDesc));
     std::vector<LandmarkId> lmIds(numKeypoints);
     AlignedVector<Eigen::Vector4d> hps_W(numKeypoints, Eigen::Vector4d::Zero());
     std::vector<size_t> ctrs(num_matching_threads);
@@ -2242,6 +2373,12 @@ void Frontend::matchToMapByThread(
       continue; // already matched
     }
   }
+  const bool useFloatDesc = multiFrame->hasFloatDescriptors(im);
+  const size_t descRowBytes = descriptorRowBytes(useFloatDesc);
+  const size_t spanK = endK > startK ? (endK - startK) : 0;
+  std::vector<double> secondBest(spanK, 1e9);
+  std::vector<double> bestRepr(spanK, 0.0);
+  const double initialMaxDist = spanK > 0 ? distances[startK] : 1e9;
   for(auto it = landmarksToMatch.begin(); it != landmarksToMatch.end(); ++it) {
 
     if(!it->second.is3d) {
@@ -2264,25 +2401,50 @@ void Frontend::matchToMapByThread(
 
       // also check image distance, unless tracking lost.
       const Eigen::Vector2d reprDist = projection - keypoints.col(k);
-      if (reprDist.dot(reprDist) > reprojectionThresholdSq) {
+      const double reprDistSq = reprDist.dot(reprDist);
+      if (reprDistSq > reprojectionThresholdSq) {
         continue;
       }
 
-      const uchar* descriptorK = ddata + k*48;
+      const uchar* descriptorK = ddata + k * descRowBytes;
+      double lmMinDist = 1e9;
       for(int d = 0; d<it->second.descriptors.rows; ++d) {
-        const double dist = brisk::Hamming::PopcntofXORed(
+        const double dist = descriptorMatchMetric(
             descriptorK,
-            it->second.descriptors.data + d*48, 3);
-        if(dist < distances[k]) {
-          distances[k] = dist;
-          lmIds[k] = it->first;
-          ctrs[threadIdx]++;
-          reprErrors[threadIdx] += sqrt(reprDist.dot(reprDist));
+            it->second.descriptors.ptr(d), useFloatDesc);
+        if(dist < lmMinDist) {
+          lmMinDist = dist;
         }
+      }
+      const size_t localIdx = k - startK;
+      if(lmMinDist < distances[k]) {
+        if (lmIds[k].isInitialised() && distances[k] < secondBest[localIdx]) {
+          secondBest[localIdx] = distances[k];
+        }
+        distances[k] = lmMinDist;
+        lmIds[k] = it->first;
+        bestRepr[localIdx] = std::sqrt(reprDistSq);
+      } else if (lmMinDist < secondBest[localIdx]) {
+        secondBest[localIdx] = lmMinDist;
       }
     }
   }
-  reprErrors[threadIdx] /= double(ctrs[threadIdx]);
+  // Apply Lowe's ratio test for HFNet float32 descriptors to suppress repetitive-texture outliers.
+  constexpr double kHfNetRatioSq = 0.85 * 0.85;
+  for (size_t k = startK; k < endK; ++k) {
+    if (!lmIds[k].isInitialised()) continue;
+    const size_t localIdx = k - startK;
+    if (useFloatDesc && secondBest[localIdx] < initialMaxDist
+        && distances[k] >= kHfNetRatioSq * secondBest[localIdx]) {
+      lmIds[k] = LandmarkId();
+      continue;
+    }
+    ctrs[threadIdx]++;
+    reprErrors[threadIdx] += bestRepr[localIdx];
+  }
+  if (ctrs[threadIdx] > 0) {
+    reprErrors[threadIdx] /= double(ctrs[threadIdx]);
+  }
 }
 
 // Match a new multiframe to existing keyframes:
@@ -2354,10 +2516,12 @@ void Frontend::matchToMapByThreadUnitialised(
 
       // also check epipolar distance (later)
       const Eigen::Vector3d e1_W=e_Ws.col(k);
-      const uchar* descriptorK = ddata + k*48;
+      const bool useFloatDesc = multiFrame->hasFloatDescriptors(im);
+      const size_t descRowBytes = descriptorRowBytes(useFloatDesc);
+      const uchar* descriptorK = ddata + k * descRowBytes;
       for(int d = 0; d<it->second.descriptors.rows; ++d) {
-        const double dist = brisk::Hamming::PopcntofXORed(
-            descriptorK, it->second.descriptors.data + d*48, 3);
+        const double dist = descriptorMatchMetric(
+            descriptorK, it->second.descriptors.ptr(d), useFloatDesc);
 
         if(dist < distances[k]) {
 
@@ -2487,20 +2651,24 @@ int Frontend::matchMotionStereo(Estimator& estimator, const ViParameters &params
       const double f0 = 0.5* (camera->focalLengthU() + camera->focalLengthV());
 
       // preprocess matchable set, get descriptors close in memory
+      const bool useFloatDesc = multiFrame0->hasFloatDescriptors(im) && multiFrame1->hasFloatDescriptors(im);
+      const size_t descRowBytes = descriptorRowBytes(useFloatDesc);
+      const int descCols = descriptorMatCols(useFloatDesc);
+      const int descType = descriptorMatType(useFloatDesc);
       std::vector<size_t> k1s;
       k1s.reserve(k1Size);
-      cv::Mat desc1(k1Size, 48, CV_8UC1);
+      cv::Mat desc1(int(k1Size), descCols, descType);
       for(size_t k1 = 0; k1 < k1Size; ++k1) {
         const uint64_t id1 = multiFrame1->landmarkId(im, k1);
         if(id1) {
           continue; // already matched
         }
         std::memcpy(
-            desc1.data+48*k1s.size(),
-            multiFrame1->keypointDescriptor(im, k1), 48);
+            desc1.ptr(int(k1s.size())),
+            multiFrame1->keypointDescriptor(im, k1), descRowBytes);
         k1s.push_back(k1);
       }
-      desc1 = desc1(cv::Rect(0,0,48,k1s.size()));
+      desc1 = desc1(cv::Rect(0, 0, descCols, int(k1s.size())));
 
       AlignedVector<MatchInfo> matchInfos(k0Size);
 
@@ -2516,7 +2684,8 @@ int Frontend::matchMotionStereo(Estimator& estimator, const ViParameters &params
             }
           }
 
-          uint32_t distances = briskMatchingThreshold_;
+          double distances = descriptorMatchThreshold(
+              briskMatchingThreshold_, params.frontend.hfnet_matching_threshold, useFloatDesc);
           bool initialisable = false;
           double quality = 0.0;
           Eigen::Vector4d hps_W(0,0,0,0);
@@ -2539,8 +2708,8 @@ int Frontend::matchMotionStereo(Estimator& estimator, const ViParameters &params
 
           for(size_t kk = 0; kk < k1s.size(); ++kk) {
             const size_t k1 = k1s[kk];
-            const uint32_t dist = brisk::Hamming::PopcntofXORed(
-                d0, desc1.data+kk*48, 3);
+            const double dist = descriptorMatchMetric(
+                d0, desc1.ptr(int(kk)), useFloatDesc);
             if(dist < distances) {
               // it's a match!
 
@@ -2771,13 +2940,15 @@ void Frontend::matchStereo(Estimator &estimator, std::shared_ptr<okvis::MultiFra
               matched = true;
             }
           } else {
-            double distances = briskMatchingThreshold_;
+            const bool useFloatDesc = multiFrame->hasFloatDescriptors(im0) && multiFrame->hasFloatDescriptors(im1);
+            double distances = descriptorMatchThreshold(
+                briskMatchingThreshold_, params.frontend.hfnet_matching_threshold, useFloatDesc);
             for(size_t k1 = 0; k1 < k1Size; ++k1) {
               if (params.frontend.use_temporal_tracking
                   && multiFrame->featureTrack(im1, k1).reserved(params.frontend.track_min_length)) continue;
-              const auto dist = brisk::Hamming::PopcntofXORed(
+              const double dist = descriptorMatchMetric(
                   multiFrame->keypointDescriptor(im0, k0),
-                    multiFrame->keypointDescriptor(im1, k1), 3);
+                  multiFrame->keypointDescriptor(im1, k1), useFloatDesc);
               if(dist < distances && triangulatePair(k0, k1, hps_W, initialisable)) {
                 // it's a match!
                 distances = dist;
@@ -2956,7 +3127,8 @@ bool Frontend::runRansac3d2d(
   const double inlierRatio = double(ransac.inliers_.size()) / double(numCorrespondences);
   if ((numInliers >= 10 && inlierRatio > 0.7)
       || (numInliers >= 15 && inlierRatio > 0.5)
-      || (numInliers >= 30 && inlierRatio > 0.45)) {
+      || (numInliers >= 30 && inlierRatio > 0.45)
+      || (numInliers >= 50 && inlierRatio > 0.25)) {
     // kick out outliers:
     if(removeOutliers) {
       std::vector<bool> inliers(numCorrespondences, false);

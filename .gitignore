@@ -7,3 +7,5 @@
 /documentation
 # Persistent runtime history; contains map chunks and cold keyframe payloads.
 /okvis-history/
+# TensorRT serialized engines are hardware-specific binaries
+*.engine

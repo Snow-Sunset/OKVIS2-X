@@ -286,10 +286,32 @@ const unsigned char * Frame::keypointDescriptor(size_t keypointIdx) const
       Exception,
       keypointIdx < keypoints_.size(),
       "keypointIdx " << keypointIdx << "out of range: keypoints has size "<< keypoints_.size())
-  return descriptors_.data + size_t(descriptors_.cols) * keypointIdx;
-#else
-  return descriptors_.data + size_t(descriptors_.cols) * keypointIdx;
 #endif
+  return descriptors_.ptr(int(keypointIdx));
+}
+
+const cv::Mat & Frame::descriptors() const
+{
+  ensurePayload();
+  return descriptors_;
+}
+
+bool Frame::hasFloatDescriptors() const
+{
+  ensurePayload();
+  return descriptors_.type() == CV_32FC1 && descriptors_.cols == 256;
+}
+
+const float * Frame::keypointFloatDescriptor(size_t keypointIdx) const
+{
+  ensurePayload();
+#ifndef NDEBUG
+  OKVIS_ASSERT_TRUE(
+      Exception,
+      keypointIdx < keypoints_.size(),
+      "keypointIdx " << keypointIdx << "out of range: keypoints has size "<< keypoints_.size())
+#endif
+  return descriptors_.ptr<float>(int(keypointIdx));
 }
 
 // Set the landmark ID

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <okvis/TrackingFrontend.hpp>
+#include <okvis/DescriptorMatching.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -79,7 +80,7 @@ struct Observation {
   size_t point = 0;
   Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
   double information = 1.0;
-  unsigned distance = 0;
+  double distance = 0.0;
   FeatureAssociation association = FeatureAssociation::BriskMap;
 };
 
@@ -227,12 +228,18 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
       auto& bucket = grid[cell];
       if (bucket.size() < kMaxKeypointsPerCell) bucket.push_back(keypoint);
     }
-    // detectAndDescribe guarantees complete 48-byte BRISK descriptor rows.
+    // detectAndDescribe guarantees complete BRISK (48B) or HFNet (256F) descriptor rows.
     if (!frame.keypointDescriptor(camera, 0)) continue;
+    const bool useFloatDesc = frame.hasFloatDescriptors(camera);
+    // Compare squared L2 (2 - 2*dot) for HFNet to avoid std::sqrt inside the hot loop.
+    const double descThreshold = descriptorMatchThreshold(threshold, params.hfnet_matching_threshold, useFloatDesc);
+    const double ratioFactor = useFloatDesc ? (0.85 * 0.85) : 0.8;
     for (size_t pointIndex = 0; pointIndex < snapshot.points.size(); ++pointIndex) {
       if (linkedPoints.count(pointIndex)) continue;
       const auto& point = snapshot.points[pointIndex];
-      if (!point.id.isInitialised() || point.descriptors.empty() || !point.point.allFinite()
+      const bool hasDesc = useFloatDesc ? !point.floatDescriptors.empty()
+                                        : !point.descriptors.empty();
+      if (!point.id.isInitialised() || !hasDesc || !point.point.allFinite()
           || std::abs(point.point.w()) < 1.0e-12) continue;
       Eigen::Vector2d projection;
       if (!project(snapshot.cameras, predicted.T_WS, camera, point.point, &projection)) continue;
@@ -240,7 +247,7 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
       const int right = int(std::floor((projection.x() + searchRadiusPixels) / kGridCellPixels));
       const int top = int(std::floor((projection.y() - searchRadiusPixels) / kGridCellPixels));
       const int bottom = int(std::floor((projection.y() + searchRadiusPixels) / kGridCellPixels));
-      unsigned best = 385, second = 385;
+      double best = 1e9, second = 1e9;
       size_t bestIndex = 0, examined = 0;
       for (int y = top; y <= bottom && examined < maxCandidates; ++y) {
         for (int x = left; x <= right && examined < maxCandidates; ++x) {
@@ -252,10 +259,16 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
             frame.getKeypoint(camera, keypoint, pixel);
             if ((pixel - projection).squaredNorm() > searchRadiusSq)
               continue;
-            const auto* descriptor = frame.keypointDescriptor(camera, keypoint);
-            unsigned distance = 385;
-            for (size_t d = 0; d < std::min(kMaxDescriptorsPerPoint, point.descriptors.size()); ++d)
-              distance = std::min(distance, hamming(descriptor, point.descriptors[d].data()));
+            double distance = 1e9;
+            if (useFloatDesc) {
+              const float* descriptor = frame.keypointFloatDescriptor(camera, keypoint);
+              for (size_t d = 0; d < std::min(kMaxDescriptorsPerPoint, point.floatDescriptors.size()); ++d)
+                distance = std::min(distance, double(hfnetUnitL2DistanceSq256(descriptor, point.floatDescriptors[d].data())));
+            } else {
+              const auto* descriptor = frame.keypointDescriptor(camera, keypoint);
+              for (size_t d = 0; d < std::min(kMaxDescriptorsPerPoint, point.descriptors.size()); ++d)
+                distance = std::min(distance, double(hamming(descriptor, point.descriptors[d].data())));
+            }
             if (distance < best) {
               second = best;
               best = distance;
@@ -266,7 +279,7 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
           }
         }
       }
-      if (double(best) >= threshold || double(best) >= 0.8 * double(second)) continue;
+      if (best >= descThreshold || best >= ratioFactor * second) continue;
       Observation match;
       match.camera = camera;
       match.keypoint = bestIndex;

@@ -24,6 +24,8 @@ option (USE_NN
         "Use keypoint classification as part of okvis, requires torch" ON)
 option (USE_GPU
         "Use keypoint classification with GPU inference, requires torch with Cuda" OFF)
+option (USE_HFNET
+        "Use HFNet TensorRT deep feature extractor and global descriptor loop closure" OFF)
 option (DO_TIMING
         "Enable timing" ON)
 option (BUILD_SHARED_LIBS

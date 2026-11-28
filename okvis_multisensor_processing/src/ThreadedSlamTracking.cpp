@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <okvis/ThreadedSlam.hpp>
+#include <okvis/DescriptorMatching.hpp>
 #include <okvis/ceres/ImuError.hpp>
 
 #include <chrono>
@@ -88,16 +89,22 @@ MultiFramePtr ThreadedSlam::copyTrackingFrame(const MultiFramePtr& frame) const 
     copy->setImage(im, frame->image(im));
     copy->setDepthImage(im, frame->depthImage(im));
     std::vector<cv::KeyPoint> keys;
-    cv::Mat descriptors(int(frame->numKeypoints(im)), int(kBriskBytes), CV_8UC1);
+    const bool isFloat = frame->hasFloatDescriptors(im);
+    const size_t rowBytes = descriptorRowBytes(isFloat);
+    cv::Mat descriptors(int(frame->numKeypoints(im)), descriptorMatCols(isFloat),
+                        descriptorMatType(isFloat));
     for (size_t k = 0; k < frame->numKeypoints(im); ++k) {
       cv::KeyPoint key;
       if (!frame->getCvKeypoint(im, k, key) || !frame->keypointDescriptor(im, k))
-        throw Exception("Cannot admit frame with incomplete BRISK features");
+        throw Exception("Cannot admit frame with incomplete features");
       keys.push_back(key);
-      std::memcpy(descriptors.ptr(int(k)), frame->keypointDescriptor(im, k), kBriskBytes);
+      std::memcpy(descriptors.ptr(int(k)), frame->keypointDescriptor(im, k), rowBytes);
     }
     copy->resetKeypoints(im, keys); // Backend resolves track IDs against its authoritative graph.
     copy->resetDescriptors(im, descriptors);
+    if (!frame->globalDescriptor(im).empty()) {
+      copy->setGlobalDescriptor(frame->globalDescriptor(im), im);
+    }
     for (size_t k = 0; k < keys.size(); ++k) {
       auto track = frame->featureTrack(im, k);
       track.association = FeatureAssociation::None; // Backend records its own association decision.
@@ -402,11 +409,19 @@ void ThreadedSlam::publishTrackingSnapshot() {
               ambiguousTracks.insert(track.id);
             }
           }
-          auto& descriptors = snapshot->points[existing->second].descriptors;
-          if (descriptors.size() >= 3) continue;
-          std::array<uint8_t, kBriskBytes> copy;
-          std::memcpy(copy.data(), descriptor, kBriskBytes);
-          descriptors.push_back(copy);
+          if (frame->hasFloatDescriptors(im)) {
+            auto& floatDescs = snapshot->points[existing->second].floatDescriptors;
+            if (floatDescs.size() >= 3) continue;
+            std::array<float, kHfNetDescriptorDim> copy;
+            std::memcpy(copy.data(), frame->keypointFloatDescriptor(im, k), kHfNetDescriptorBytes);
+            floatDescs.push_back(copy);
+          } else {
+            auto& descriptors = snapshot->points[existing->second].descriptors;
+            if (descriptors.size() >= 3) continue;
+            std::array<uint8_t, kBriskBytes> copy;
+            std::memcpy(copy.data(), descriptor, kBriskBytes);
+            descriptors.push_back(copy);
+          }
         }
       }
     }

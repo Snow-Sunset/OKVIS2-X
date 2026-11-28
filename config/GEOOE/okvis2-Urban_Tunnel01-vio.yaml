@@ -1,32 +1,33 @@
 %YAML:1.0
 # GEOOE Urban_Tunnel01 VIO-only: stereo cameras + IMU, no LiDAR input.
-# T_SC is copied from T_IMU_CamL/R (camera frame into IMU frame).
+# Note: In Urban_Tunnel01.db3, /left_camera/compressed and /right_camera/compressed
+# are already stereo-rectified (dy ~ 0.3 px) and physically swapped (/left_camera is
+# the right camera, /right_camera is the left camera). T_SC0/T_SC1 below align with
+# cam0=/left_camera and cam1=/right_camera while preserving the raw camera-IMU gravity frame.
 cameras:
-  - T_SC: [0.00458595, -0.00877931, 0.99995095, 0.13519371,
-      -0.99997425, 0.00548025, 0.00463417, 0.15905829,
-      -0.00552066, -0.99994644, -0.00875395, 0.00537348,
+  - T_SC: [0.00312347, -0.00993567, 0.99994576, 0.13591429,
+      -0.99998869, 0.00355669, 0.00315895, -0.19659858,
+      -0.00358789, -0.99994431, -0.00992445, 0.01062635,
       0.0, 0.0, 0.0, 1.0]
     image_dimension: [1224, 1024]
-    distortion_coefficients: [-0.054564387916302, 0.118401668712345,
-      -0.00005660201404086453, 0.0001663858521146268, -0.0347627411856, 0.0, 0.0, 0.0]
-    distortion_type: radialtangential8
-    focal_length: [1178.885033542471, 1179.140805904268]
-    principal_point: [606.6447526169975, 520.465787177123]
+    distortion_coefficients: [0.0, 0.0, 0.0, 0.0]
+    distortion_type: radialtangential
+    focal_length: [1177.4751152675025, 1177.641306474967]
+    principal_point: [614.7305893732522, 515.478577705650]
     cam_model: pinhole
     camera_type: gray
     mapping: false
     mapping_rectification: false
     slam_use: okvis
-  - T_SC: [0.00166323, -0.01109482, 0.99993707, 0.13552398,
-      -0.99999725, 0.00163484, 0.00168147, -0.19660059,
-      -0.00165339, -0.99993711, -0.01109208, 0.01715528,
+  - T_SC: [0.00312347, -0.00993567, 0.99994576, 0.13480340,
+      -0.99998869, 0.00355669, 0.00315895, 0.15905628,
+      -0.00358789, -0.99994431, -0.00992445, 0.01190241,
       0.0, 0.0, 0.0, 1.0]
     image_dimension: [1224, 1024]
-    distortion_coefficients: [-0.054720755161749, 0.121867423561453,
-      0.0002761411734940336, 0.0002831601051633437, -0.044701434206636, 0.0, 0.0, 0.0]
-    distortion_type: radialtangential8
-    focal_length: [1176.065196992534, 1176.141807045666]
-    principal_point: [622.8164261295069, 510.4913682341769]
+    distortion_coefficients: [0.0, 0.0, 0.0, 0.0]
+    distortion_type: radialtangential
+    focal_length: [1177.4751152675025, 1177.641306474967]
+    principal_point: [614.7305893732522, 515.478577705650]
     cam_model: pinhole
     camera_type: gray
     mapping: false
@@ -79,6 +80,17 @@ frontend_parameters:
   tracking_max_keyframe_interval: 0.25
   tracking_keyframe_translation: 0.5
   tracking_keyframe_rotation: 0.15
+  # HFNet TensorRT deep keypoints (256-D float32) + NetVLAD (4096-D) loop closure
+  # Build with -DUSE_HFNET=ON and generate engines via tools/convert_hfnet_trt.sh before setting true.
+  use_hfnet: true
+  hfnet_local_engine: "/home/gc/slam_project/visual_slam/okvis2x_ros2_ws/src/OKVIS2-X/model/hfnet_full_local_640x480_fp16.engine"
+  hfnet_global_engine: "/home/gc/slam_project/visual_slam/okvis2x_ros2_ws/src/OKVIS2-X/model/hfnet_global_640x480_fp16.engine"
+  hfnet_input_width: 640
+  hfnet_input_height: 480
+  hfnet_keypoint_threshold: 0.005
+  hfnet_nms_radius: 4
+  hfnet_matching_threshold: 0.7
+  hfnet_loop_threshold: 0.75
 
 estimator_parameters:
   memory_bounded: true
@@ -87,7 +99,7 @@ estimator_parameters:
   num_imu_frames: 3
   do_loop_closures: true
   do_final_ba: true
-  enforce_realtime: false
+  enforce_realtime: true
   realtime_min_iterations: 3
   realtime_max_iterations: 10
   realtime_time_limit: 0.035
@@ -101,4 +113,5 @@ output_parameters:
   display_topview: true
   display_matches: true
   display_overhead: false
+  display_temporal_matches: true
   enable_submapping: false

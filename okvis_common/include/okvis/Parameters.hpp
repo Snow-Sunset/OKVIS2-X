@@ -131,6 +131,15 @@ struct FrontendParameters {
   double tracking_max_keyframe_interval = 0.25; ///< Maximum interval between backend candidates. [sensor s]
   double tracking_keyframe_translation = 0.5; ///< Translation requesting a backend candidate. [m]
   double tracking_keyframe_rotation = 0.15; ///< Rotation requesting a backend candidate. [rad]
+  bool use_hfnet = false; ///< Use HFNet TensorRT deep keypoints, 256-D descriptors, and 4096-D loop closure.
+  std::string hfnet_local_engine = ""; ///< Path to TensorRT .engine built from hfnet_full_local.onnx.
+  std::string hfnet_global_engine = ""; ///< Path to TensorRT .engine built from hfnet-onnx-float/hfnet.onnx.
+  int hfnet_input_width = 640; ///< HFNet local inference width.
+  int hfnet_input_height = 480; ///< HFNet local inference height.
+  double hfnet_keypoint_threshold = 0.005; ///< Minimum HFNet keypoint score threshold.
+  int hfnet_nms_radius = 4; ///< HFNet score-map NMS radius. [network pixels]
+  double hfnet_matching_threshold = 0.7; ///< Maximum L2 distance for 256-D L2-normalized HFNet descriptors.
+  double hfnet_loop_threshold = 0.75; ///< Minimum cosine similarity for 4096-D NetVLAD loop candidates.
 };
 
 /**

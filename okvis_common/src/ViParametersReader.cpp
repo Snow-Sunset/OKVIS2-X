@@ -384,6 +384,33 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                       "use_stereo_tracking must be a boolean")
     parseEntry(frontendNode, "use_stereo_tracking", viParameters_.frontend.use_stereo_tracking);
   }
+  viParameters_.frontend.use_hfnet = frontendDefaults.use_hfnet;
+  if (!frontendNode["use_hfnet"].empty()) {
+    const auto node = frontendNode["use_hfnet"];
+    OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                      "use_hfnet must be a boolean")
+    parseEntry(frontendNode, "use_hfnet", viParameters_.frontend.use_hfnet);
+  }
+  viParameters_.frontend.hfnet_local_engine = frontendDefaults.hfnet_local_engine;
+  if (!frontendNode["hfnet_local_engine"].empty()) {
+    parseEntry(frontendNode, "hfnet_local_engine", viParameters_.frontend.hfnet_local_engine);
+  }
+  viParameters_.frontend.hfnet_global_engine = frontendDefaults.hfnet_global_engine;
+  if (!frontendNode["hfnet_global_engine"].empty()) {
+    parseEntry(frontendNode, "hfnet_global_engine", viParameters_.frontend.hfnet_global_engine);
+  }
+  readPositiveInteger("hfnet_input_width", frontendDefaults.hfnet_input_width,
+                      viParameters_.frontend.hfnet_input_width);
+  readPositiveInteger("hfnet_input_height", frontendDefaults.hfnet_input_height,
+                      viParameters_.frontend.hfnet_input_height);
+  readPositiveReal("hfnet_keypoint_threshold", frontendDefaults.hfnet_keypoint_threshold,
+                   viParameters_.frontend.hfnet_keypoint_threshold);
+  readPositiveInteger("hfnet_nms_radius", frontendDefaults.hfnet_nms_radius,
+                      viParameters_.frontend.hfnet_nms_radius);
+  readPositiveReal("hfnet_matching_threshold", frontendDefaults.hfnet_matching_threshold,
+                   viParameters_.frontend.hfnet_matching_threshold);
+  readPositiveReal("hfnet_loop_threshold", frontendDefaults.hfnet_loop_threshold,
+                   viParameters_.frontend.hfnet_loop_threshold);
 
   // Parameters regarding the estimator.
   const auto estimatorNode = file["estimator_parameters"];

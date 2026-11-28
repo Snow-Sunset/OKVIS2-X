@@ -197,6 +197,21 @@ class Frame
   /// \return The descriptor data pointer; nullptr if out of bounds.
   inline const unsigned char * keypointDescriptor(size_t keypointIdx) const;
 
+  /// \brief Access the raw descriptor matrix (CV_8UC1 for BRISK, CV_32FC1 for HFNet).
+  inline const cv::Mat & descriptors() const;
+
+  /// \brief True if this frame stores 256-D float32 HFNet local descriptors.
+  inline bool hasFloatDescriptors() const;
+
+  /// \brief Access a 256-D float32 descriptor row.
+  inline const float * keypointFloatDescriptor(size_t keypointIdx) const;
+
+  /// \brief Optional 4096-D float32 NetVLAD global descriptor (kept resident across image release).
+  inline const std::vector<float> & globalDescriptor() const { return globalDescriptor_; }
+  inline void setGlobalDescriptor(std::vector<float> descriptor) {
+    globalDescriptor_ = std::move(descriptor);
+  }
+
   /// \brief Set the landmark ID.
   /// @param[in] keypointIdx The requested keypoint's index.
   /// @param[in] landmarkId The landmark Id.
@@ -276,6 +291,7 @@ class Frame
 
   mutable std::vector<bool> backProjectionsValid_; ///< Also need to chache if back-projections are valid.
   mutable cv::Mat descriptors_;  ///< we store the descriptors using OpenCV's matrices
+  std::vector<float> globalDescriptor_;  ///< optional NetVLAD global descriptor (e.g. 4096-D float32)
   mutable cv::Mat classifications_; ///< per keypoint classification.
   mutable std::vector<uint64_t> landmarkIds_;  ///< landmark Id, if associated -- 0 otherwise
   mutable std::vector<FeatureTrack> featureTracks_;

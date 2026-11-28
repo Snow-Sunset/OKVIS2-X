@@ -408,6 +408,7 @@ int main(int argc, char **argv) {
     }
 
     // No callback may race Subscriber shutdown or the final estimator drain.
+    LOG(INFO) << "Shutdown requested: stopping ROS2 sensor executor...";
     stopExecutor();
     if (executorException) std::rethrow_exception(executorException);
 
@@ -420,10 +421,12 @@ int main(int argc, char **argv) {
 
     // Finish local optimisation/publication before the mapping tail, while
     // keeping the estimator available to consume mapping alignment callbacks.
+    LOG(INFO) << "Shutdown: draining remaining estimator frames and pending backend updates...";
     while (estimator.processFrame())
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     estimator.flushPendingUpdates();
     if (seInterface) {
+      LOG(INFO) << "Shutdown: waiting for submapping integration to finish...";
       while (!seInterface->finishedIntegrating()) {
         estimator.processPendingSubmapAlignments();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

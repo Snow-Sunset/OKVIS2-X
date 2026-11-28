@@ -129,6 +129,7 @@ size_t Frame::residentPayloadBytes() const {
   if (!payloadResident_) return 0;
   return image_.total() * image_.elemSize() + depthImage_.total() * depthImage_.elemSize() +
       descriptors_.total() * descriptors_.elemSize() + classifications_.total() * classifications_.elemSize() +
+      globalDescriptor_.capacity() * sizeof(float) +
       keypoints_.capacity() * sizeof(cv::KeyPoint) +
       backProjections_.capacity() * sizeof(Eigen::Vector3d) + backProjectionsValid_.capacity() / 8 +
       landmarkIds_.capacity() * sizeof(uint64_t) + landmarks_.capacity() * sizeof(Eigen::Vector4d) +
@@ -217,7 +218,8 @@ void Frame::ensurePayload() const {
         loaded.backProjections_.size() != loaded.backProjectionsValid_.size() ||
         (!loaded.backProjections_.empty() && loaded.backProjections_.size() != n) ||
         (!loaded.descriptors_.empty() &&
-         (size_t(loaded.descriptors_.rows) != n || loaded.descriptors_.type() != CV_8UC1)) ||
+         (size_t(loaded.descriptors_.rows) != n ||
+          (loaded.descriptors_.type() != CV_8UC1 && loaded.descriptors_.type() != CV_32FC1))) ||
         (classified && n &&
          (size_t(loaded.classifications_.rows) != n || loaded.classifications_.cols != 19 ||
           loaded.classifications_.type() != CV_32FC1)))

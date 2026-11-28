@@ -76,6 +76,17 @@ frontend_parameters:
   tracking_max_keyframe_interval: 0.25 # sensor seconds; request backend candidate
   tracking_keyframe_translation: 0.5 # m; request backend candidate
   tracking_keyframe_rotation: 0.15 # rad; request backend candidate
+  # HFNet TensorRT deep keypoints (256-D float32) + NetVLAD (4096-D) loop closure
+  # Build with -DUSE_HFNET=ON and generate engines via tools/convert_hfnet_trt.sh before setting true.
+  use_hfnet: true
+  hfnet_local_engine: "/home/gc/slam_project/visual_slam/okvis2x_ros2_ws/src/OKVIS2-X/model/hfnet_full_local_640x480_fp16.engine"
+  hfnet_global_engine: "/home/gc/slam_project/visual_slam/okvis2x_ros2_ws/src/OKVIS2-X/model/hfnet_global_640x480_fp16.engine"
+  hfnet_input_width: 640
+  hfnet_input_height: 480
+  hfnet_keypoint_threshold: 0.005
+  hfnet_nms_radius: 4
+  hfnet_matching_threshold: 0.7
+  hfnet_loop_threshold: 0.75
 estimator_parameters:
   # Cold images are released; loop-closure features stay in RAM. No history disk archive.
   memory_bounded: true
@@ -97,4 +108,9 @@ estimator_parameters:
   full_graph_num_threads: 3
   p_dbow: 0.55
   drift_percentage_heuristic: 10.0
-output_parameters: {display_topview: true, display_matches: true, display_overhead: false, display_temporal_matches: false, enable_submapping: true}
+output_parameters:
+  display_topview: true
+  display_matches: true
+  display_overhead: false
+  display_temporal_matches: true
+  enable_submapping: true

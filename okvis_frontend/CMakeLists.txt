@@ -16,10 +16,25 @@ endif()
 if(USE_NN AND NOT Torch_FOUND)
   find_package(Torch REQUIRED)
 endif()
+if(USE_HFNET)
+  find_package(CUDAToolkit REQUIRED)
+  find_path(TENSORRT_INCLUDE_DIR NvInfer.h
+    HINTS ${TensorRT_ROOT} $ENV{TensorRT_ROOT} /usr/include/x86_64-linux-gnu /usr/local/TensorRT/include /opt/TensorRT/include
+    PATH_SUFFIXES include)
+  find_library(TENSORRT_LIBRARY nvinfer
+    HINTS ${TensorRT_ROOT} $ENV{TensorRT_ROOT} /usr/lib/x86_64-linux-gnu /usr/local/TensorRT/lib /opt/TensorRT/lib
+    PATH_SUFFIXES lib lib64)
+  if(NOT TENSORRT_INCLUDE_DIR OR NOT TENSORRT_LIBRARY)
+    message(FATAL_ERROR "USE_HFNET=ON requires TensorRT (NvInfer.h and libnvinfer). Set -DTensorRT_ROOT=/path/to/TensorRT or install libnvinfer-dev.")
+  endif()
+  message(STATUS "HFNet TensorRT enabled: include=${TENSORRT_INCLUDE_DIR}, lib=${TENSORRT_LIBRARY}")
+endif()
 
 set(LIB_NAME okvis_frontend)
 add_library(${LIB_NAME}
   include/DBoW2/FBrisk.hpp
+  include/okvis/DescriptorMatching.hpp
+  include/okvis/HfNetExtractor.hpp
   include/okvis/triangulation/stereo_triangulation.hpp
   include/opengv/absolute_pose/FrameNoncentralAbsoluteAdapter.hpp
   include/opengv/absolute_pose/LoopclosureNoncentralAbsoluteAdapter.hpp
@@ -32,6 +47,7 @@ add_library(${LIB_NAME}
   src/FrameRelativeAdapter.cpp
   src/Frontend.cpp
   src/FrontendPlaceRecognition.cpp
+  src/HfNetExtractor.cpp
   src/TrackingFrontend.cpp
   src/TemporalFeatureTracker.cpp
   src/TemporalMatching.cpp
@@ -79,6 +95,11 @@ if(USE_NN)
   if(USE_GPU)
     target_compile_definitions(${LIB_NAME} PUBLIC OKVIS_USE_GPU)
   endif()
+endif()
+if(USE_HFNET)
+  target_compile_definitions(${LIB_NAME} PUBLIC OKVIS_USE_HFNET)
+  target_include_directories(${LIB_NAME} PRIVATE ${TENSORRT_INCLUDE_DIR})
+  target_link_libraries(${LIB_NAME} PRIVATE ${TENSORRT_LIBRARY} CUDA::cudart)
 endif()
 add_library(okvis::Frontend ALIAS ${LIB_NAME})
 

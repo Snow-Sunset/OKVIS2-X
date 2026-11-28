@@ -58,6 +58,24 @@ class TemporalFeatureTracker {
                                                const std::vector<cv::KeyPoint>& leftKeypoints,
                                                double maxRoundTripError);
 
+  /// Descriptor-based temporal tracking (e.g., HFNet 256-D float32 descriptors)
+  /// replacing LK optical flow while preserving FeatureTrack{id, length} semantics.
+  std::vector<FeatureTrack> trackByDescriptors(
+      const cv::Mat& image, const Time& timestamp,
+      const std::vector<cv::KeyPoint>& currentKeypoints,
+      const cv::Mat& currentDescriptors,
+      double maxL2Distance,
+      const Predictor& predictor = Predictor());
+
+  /// Descriptor-based left-to-right stereo matching (e.g., HFNet 256-D float32).
+  /// Returns rightToLeft of size rightKeypoints.size() (-1 if unmatched).
+  static std::vector<int> matchStereoDescriptors(
+      const std::vector<cv::KeyPoint>& leftKeypoints,
+      const cv::Mat& leftDescriptors,
+      const std::vector<cv::KeyPoint>& rightKeypoints,
+      const cv::Mat& rightDescriptors,
+      double maxL2Distance);
+
  private:
   FrontendParameters parameters_;
   size_t cameraIndex_;
@@ -67,6 +85,7 @@ class TemporalFeatureTracker {
   std::vector<cv::Mat> pendingPyramid_;
   Time previousTime_;
   std::vector<cv::KeyPoint> previousKeypoints_;
+  cv::Mat previousDescriptors_;
   std::vector<FeatureTrack> previousTracks_;
   std::map<uint64_t, Eigen::Vector3d> trackPoints_;
 };
