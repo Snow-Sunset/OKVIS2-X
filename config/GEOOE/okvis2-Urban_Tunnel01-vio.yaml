@@ -78,7 +78,7 @@ frontend_parameters:
   tracking_max_landmarks: 2000
   tracking_map_radius: 50.0
   tracking_max_keyframe_interval: 0.25
-  tracking_keyframe_translation: 0.5
+  tracking_keyframe_translation: 1.0
   tracking_keyframe_rotation: 0.15
   # HFNet TensorRT deep keypoints (256-D float32) + NetVLAD (4096-D) loop closure
   # Build with -DUSE_HFNET=ON and generate engines via tools/convert_hfnet_trt.sh before setting true.
@@ -100,10 +100,10 @@ estimator_parameters:
   do_loop_closures: true
   do_final_ba: true
   enforce_realtime: true
-  realtime_min_iterations: 3
-  realtime_max_iterations: 10
+  realtime_min_iterations: 2
+  realtime_max_iterations: 6
   realtime_time_limit: 0.035
-  realtime_num_threads: 3
+  realtime_num_threads: 5
   full_graph_iterations: 15
   full_graph_num_threads: 3
   p_dbow: 0.55

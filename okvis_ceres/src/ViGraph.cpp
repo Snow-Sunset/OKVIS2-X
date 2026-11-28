@@ -1,4 +1,4 @@
-﻿/**
+/**
  * OKVIS2-X - Open Keyframe-based Visual-Inertial SLAM Configurable with Dense 
  * Depth or LiDAR, and GNSS
  *
@@ -250,7 +250,9 @@ ViGraph::ViGraph() : globCartesianFrame_(earth_)
   problem_.reset(new ::ceres::Problem(problemOptions));
   options_.linear_solver_type = ::ceres::SPARSE_NORMAL_CHOLESKY;
   options_.trust_region_strategy_type = ::ceres::DOGLEG;
-  //options_.dense_linear_algebra_library_type = ::ceres::LAPACK; // somehow slow on Jetson...
+#if !defined(CERES_NO_LAPACK) && !defined(__aarch64__) && !defined(__arm__)
+  options_.dense_linear_algebra_library_type = ::ceres::LAPACK;
+#endif
 }
 
 int ViGraph::addCamera(const CameraParameters& cameraParameters) {
@@ -1852,6 +1854,29 @@ bool ViGraph::softConstrainExtrinsics(double posStd, double rotStd)
 
 void ViGraph::updateLandmarks()
 {
+  // Pre-cache camera poses T_WCi and their inverses once per (state, camera) pair
+  // instead of recomputing T_WS * T_SCi and inverse() for every observation.
+  struct CachedCamPose {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    kinematics::Transformation T_WCi;
+    kinematics::Transformation T_CiW;
+    double* poseParams = nullptr;
+    double* extrinsicsParams = nullptr;
+  };
+  std::map<std::pair<uint64_t, size_t>, CachedCamPose> camPoseCache;
+  for (const auto& stateEntry : states_) {
+    const State& state = stateEntry.second;
+    const kinematics::Transformation T_WS = state.pose->estimate();
+    for (size_t camIdx = 0; camIdx < state.extrinsics.size(); ++camIdx) {
+      CachedCamPose entry;
+      entry.T_WCi = T_WS * state.extrinsics[camIdx]->estimate();
+      entry.T_CiW = entry.T_WCi.inverse();
+      entry.poseParams = state.pose->parameters();
+      entry.extrinsicsParams = state.extrinsics[camIdx]->parameters();
+      camPoseCache.emplace(std::make_pair(stateEntry.first.value(), camIdx), std::move(entry));
+    }
+  }
+
   for (auto it = landmarks_.begin(); it != landmarks_.end(); ++it) {
     Eigen::Vector4d hp_W = it->second.hPoint->estimate();
     const size_t num = it->second.observations.size();
@@ -1863,20 +1888,16 @@ void ViGraph::updateLandmarks()
     if(num>0){
       Eigen::Array<double, 3, Eigen::Dynamic> dirs(3,num);
       int o=0;
-      //bool bad = false;
+      double* pointParams = it->second.hPoint->parameters();
       for(const auto& observation : it->second.observations) {
-        kinematics::Transformation T_WS, T_SCi;
-        const StateId stateId(observation.first.frameId);
-        const State & state = states_.at(stateId);
-        T_WS = state.pose->estimate();
-        T_SCi = state.extrinsics.at(observation.first.cameraIndex)->estimate();
-        kinematics::Transformation T_WCi = T_WS*T_SCi;
-        Eigen::Vector4d pos_Ci = T_WCi.inverse()*hp_W;
+        const auto& camPose = camPoseCache.at(
+            std::make_pair(observation.first.frameId, observation.first.cameraIndex));
+        Eigen::Vector4d pos_Ci = camPose.T_CiW * hp_W;
 
         if(fabs(pos_Ci[3])>1.0e-12) {
           pos_Ci = pos_Ci/pos_Ci[3];
         }
-        Eigen::Vector3d dir_W = (T_WCi.C()*pos_Ci.head<3>()).normalized();
+        Eigen::Vector3d dir_W = (camPose.T_WCi.C()*pos_Ci.head<3>()).normalized();
         if(pos_Ci[2]<0.1) {
           behind = true;
         }
@@ -1886,15 +1907,11 @@ void ViGraph::updateLandmarks()
 
         // consider only small reprojection errors
         Eigen::Vector2d err;
-        double* params[3];
-        params[0] = state.pose->parameters();
-        params[1] = it->second.hPoint->parameters();
-        params[2] = state.extrinsics.at(observation.first.cameraIndex)->parameters();
+        double* params[3] = {camPose.poseParams, pointParams, camPose.extrinsicsParams};
         observation.second.errorTerm->Evaluate(params, err.data(), nullptr);
         const double err_norm = err.norm();
 
         if(err_norm>2.5) {
-          //bad = true;
           continue;
         }
 
@@ -1903,7 +1920,7 @@ void ViGraph::updateLandmarks()
           // if it was far away, leave it far away; but make sure it's in front
           // of the camera and at least at 10 cm...
           const double dist = std::max(0.1,pos_Ci.norm());
-          best_pos.head<3>() = T_WCi.r() + dist*dir_W;
+          best_pos.head<3>() = camPose.T_WCi.r() + dist*dir_W;
           best_pos[3]=1.0;
           best_err = err_norm;
         }
@@ -1911,11 +1928,12 @@ void ViGraph::updateLandmarks()
         dirs.col(o) = dir_W;
         ++o;
       }
-      Eigen::Array<double, 3, Eigen::Dynamic> dirso(3,o);
-      dirso = dirs.topLeftCorner(3,o);
-      Eigen::Vector3d std_dev =
-        ((dirso.colwise() - dirso.rowwise().mean()).square().rowwise().sum()).sqrt();
-      quality = std_dev.norm();
+      if (o > 0) {
+        const auto dirso = dirs.topLeftCorner(3, o);
+        Eigen::Vector3d std_dev =
+          ((dirso.colwise() - dirso.rowwise().mean()).square().rowwise().sum()).sqrt();
+        quality = std_dev.norm();
+      }
       if(quality > 0.04) {
         isInitialised = true;
       } else {
@@ -1931,19 +1949,10 @@ void ViGraph::updateLandmarks()
   }
 }
 
-#ifdef USE_OPENMP
 void ViGraph::optimise(int maxIterations, int numThreads, bool verbose)
-#else
-// avoid warning since numThreads unused
-void ViGraph::optimise(int maxIterations, int /*numThreads*/, bool verbose)
-#warning openmp not detected, your system may be slower than expected
-#endif
 {
   // assemble options
-
-#ifdef USE_OPENMP
-  options_.num_threads = int(numThreads);
-#endif
+  options_.num_threads = std::max(1, int(numThreads));
   options_.max_num_iterations = int(maxIterations);
 
   if (verbose) {

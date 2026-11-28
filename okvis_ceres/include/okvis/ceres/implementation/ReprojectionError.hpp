@@ -91,19 +91,21 @@ bool ReprojectionError<GEOMETRY_T>::EvaluateWithMinimalJacobians(
                           parameters[2][4], parameters[2][5]);
   q_SC.normalize();
 
-  // transform the point into the camera:
-  Eigen::Matrix3d C_SC = q_SC.toRotationMatrix();
-  Eigen::Matrix3d C_CS = C_SC.transpose();
-  Eigen::Matrix4d T_CS = Eigen::Matrix4d::Identity();
-  T_CS.topLeftCorner<3, 3>() = C_CS;
-  T_CS.topRightCorner<3, 1>() = -C_CS * t_SC_S;
-  Eigen::Matrix3d C_WS = q_WS.toRotationMatrix();
-  Eigen::Matrix3d C_SW = C_WS.transpose();
-  Eigen::Matrix4d T_SW = Eigen::Matrix4d::Identity();
-  T_SW.topLeftCorner<3, 3>() = C_SW;
-  T_SW.topRightCorner<3, 1>() = -C_SW * t_WS_W;
-  Eigen::Vector4d hp_S = T_SW * hp_W;
-  Eigen::Vector4d hp_C = T_CS * hp_S;
+  // transform the point into the camera directly in 3D (avoid 4x4 matrix construction/products)
+  const Eigen::Matrix3d C_SC = q_SC.toRotationMatrix();
+  const Eigen::Matrix3d C_CS = C_SC.transpose();
+  const Eigen::Matrix3d C_WS = q_WS.toRotationMatrix();
+  const Eigen::Matrix3d C_SW = C_WS.transpose();
+
+  const double w = hp_W[3];
+  const Eigen::Vector3d p_W_minus_t = hp_W.head<3>() - t_WS_W * w;
+  const Eigen::Vector3d p_S = C_SW * p_W_minus_t;
+  const Eigen::Vector3d p_S_minus_t = p_S - t_SC_S * w;
+  const Eigen::Vector4d hp_C(
+      C_CS.row(0).dot(p_S_minus_t),
+      C_CS.row(1).dot(p_S_minus_t),
+      C_CS.row(2).dot(p_S_minus_t),
+      w);
 
   // calculate the reprojection error
   measurement_t kp;
@@ -116,102 +118,84 @@ bool ReprojectionError<GEOMETRY_T>::EvaluateWithMinimalJacobians(
     cameraGeometry_->projectHomogeneous(hp_C, &kp);
   }
 
-  measurement_t error = measurement_ - kp;
-
-  // weight:
-  measurement_t weighted_error = squareRootInformation_ * error;
+  const measurement_t weighted_error = squareRootInformation_ * (measurement_ - kp);
 
   // assign:
   residuals[0] = weighted_error[0];
   residuals[1] = weighted_error[1];
 
-  // check validity:
-  const bool valid = true;
-
   // calculate jacobians, if required
   // This is pretty close to Paul Furgale's thesis. eq. 3.100 on page 40
   if (jacobians != nullptr) {
-    if (jacobians[0] != nullptr) {
-      Eigen::Vector3d p = hp_W.head<3>() - t_WS_W * hp_W[3];
-      Eigen::Matrix<double, 4, 6> J;
-      J.setZero();
-      J.topLeftCorner<3, 3>() = C_SW * hp_W[3];
-      J.topRightCorner<3, 3>() = -C_SW * okvis::kinematics::crossMx(p);
+    const Eigen::Matrix<double, 2, 3> Jh_3 = Jh_weighted.leftCols<3>();
+    const Eigen::Matrix<double, 2, 3> Jh_CS = Jh_3 * C_CS;
+    const bool needJ0 = (jacobians[0] != nullptr);
+    const bool needJ1 = (jacobians[1] != nullptr);
+    Eigen::Matrix<double, 2, 3> Jh_CW;
+    if (needJ0 || needJ1) {
+      Jh_CW = Jh_CS * C_SW;
+    }
 
-      // compute the minimal version
+    if (needJ0) {
+      // compute the minimal version: J0_minimal = Jh_3 * C_CS * [C_SW * w, -C_SW * [p]_x]
       Eigen::Matrix<double, 2, 6, Eigen::RowMajor> J0_minimal;
-      J0_minimal = Jh_weighted * T_CS * J;
-      if (!valid)
-        J0_minimal.setZero();
+      J0_minimal.leftCols<3>() = Jh_CW * w;
+      J0_minimal.block<1, 3>(0, 3) = p_W_minus_t.cross(Jh_CW.row(0).transpose()).transpose();
+      J0_minimal.block<1, 3>(1, 3) = p_W_minus_t.cross(Jh_CW.row(1).transpose()).transpose();
 
       // pseudo inverse of the local parametrization Jacobian:
-      Eigen::Matrix<double, 6, 7, Eigen::RowMajor> J_lift;
-      PoseManifold::minusJacobian(parameters[0], J_lift.data());
+      // J_lift = [I_3, 0; 0, 2 * oplus(q_inv).topRows<3>()]
+      const Eigen::Quaterniond q_WS_inv(parameters[0][6], -parameters[0][3],
+                                        -parameters[0][4], -parameters[0][5]);
+      const Eigen::Matrix<double, 3, 4> J_lift_q =
+          2.0 * okvis::kinematics::oplus(q_WS_inv).topRows<3>();
 
       // hallucinate Jacobian w.r.t. state
-      Eigen::Map<Eigen::Matrix<double, 2, 7, Eigen::RowMajor> > J0(
-          jacobians[0]);
-      J0 = J0_minimal * J_lift;
+      Eigen::Map<Eigen::Matrix<double, 2, 7, Eigen::RowMajor> > J0(jacobians[0]);
+      J0.leftCols<3>() = J0_minimal.leftCols<3>();
+      J0.rightCols<4>() = J0_minimal.rightCols<3>() * J_lift_q;
 
       // if requested, provide minimal Jacobians
-      if (jacobiansMinimal != nullptr) {
-        if (jacobiansMinimal[0] != nullptr) {
-          Eigen::Map<Eigen::Matrix<double, 2, 6, Eigen::RowMajor> > J0_minimal_mapped(
-              jacobiansMinimal[0]);
-          J0_minimal_mapped = J0_minimal;
-        }
+      if (jacobiansMinimal != nullptr && jacobiansMinimal[0] != nullptr) {
+        Eigen::Map<Eigen::Matrix<double, 2, 6, Eigen::RowMajor> > J0_minimal_mapped(
+            jacobiansMinimal[0]);
+        J0_minimal_mapped = J0_minimal;
       }
-
     }
-    if (jacobians[1] != nullptr) {
-      Eigen::Map<Eigen::Matrix<double, 2, 4, Eigen::RowMajor> > J1(
-          jacobians[1]);  // map the raw pointer to an Eigen matrix for convenience
-      Eigen::Matrix4d T_CW = (T_CS * T_SW);
-      J1 = -Jh_weighted * T_CW;
-      if (!valid)
-        J1.setZero();
+    if (needJ1) {
+      Eigen::Map<Eigen::Matrix<double, 2, 4, Eigen::RowMajor> > J1(jacobians[1]);
+      J1.leftCols<3>() = -Jh_CW;
+      J1.col(3) = Jh_CW * t_WS_W + Jh_CS * t_SC_S - Jh_weighted.col(3);
 
       // if requested, provide minimal Jacobians
-      if (jacobiansMinimal != nullptr) {
-        if (jacobiansMinimal[1] != nullptr) {
-          Eigen::Map<Eigen::Matrix<double, 2, 3, Eigen::RowMajor> > J1_minimal_mapped(
-              jacobiansMinimal[1]);
-          Eigen::Matrix<double, 4, 3> S;
-          S.setZero();
-          S.topLeftCorner<3, 3>().setIdentity();
-          J1_minimal_mapped = J1 * S;  // this is for Euclidean-style perturbation only.
-        }
+      if (jacobiansMinimal != nullptr && jacobiansMinimal[1] != nullptr) {
+        Eigen::Map<Eigen::Matrix<double, 2, 3, Eigen::RowMajor> > J1_minimal_mapped(
+            jacobiansMinimal[1]);
+        J1_minimal_mapped = J1.leftCols<3>();  // Euclidean-style perturbation.
       }
     }
     if (jacobians[2] != nullptr) {
-      Eigen::Vector3d p = hp_S.head<3>() - t_SC_S * hp_S[3];
-      Eigen::Matrix<double, 4, 6> J;
-      J.setZero();
-      J.topLeftCorner<3, 3>() = C_CS * hp_S[3];
-      J.topRightCorner<3, 3>() = -C_CS * okvis::kinematics::crossMx(p);
-
-      // compute the minimal version
+      // compute the minimal version: J2_minimal = Jh_3 * [C_CS * w, -C_CS * [p_S - t_SC*w]_x]
       Eigen::Matrix<double, 2, 6, Eigen::RowMajor> J2_minimal;
-      J2_minimal = Jh_weighted * J;
-      if (!valid)
-        J2_minimal.setZero();
+      J2_minimal.leftCols<3>() = Jh_CS * w;
+      J2_minimal.block<1, 3>(0, 3) = p_S_minus_t.cross(Jh_CS.row(0).transpose()).transpose();
+      J2_minimal.block<1, 3>(1, 3) = p_S_minus_t.cross(Jh_CS.row(1).transpose()).transpose();
 
-      // pseudo inverse of the local parametrization Jacobian:
-      Eigen::Matrix<double, 6, 7, Eigen::RowMajor> J_lift;
-      PoseManifold::minusJacobian(parameters[2], J_lift.data());
+      const Eigen::Quaterniond q_SC_inv(parameters[2][6], -parameters[2][3],
+                                        -parameters[2][4], -parameters[2][5]);
+      const Eigen::Matrix<double, 3, 4> J_lift_q =
+          2.0 * okvis::kinematics::oplus(q_SC_inv).topRows<3>();
 
       // hallucinate Jacobian w.r.t. state
-      Eigen::Map<Eigen::Matrix<double, 2, 7, Eigen::RowMajor> > J2(
-          jacobians[2]);
-      J2 = J2_minimal * J_lift;
+      Eigen::Map<Eigen::Matrix<double, 2, 7, Eigen::RowMajor> > J2(jacobians[2]);
+      J2.leftCols<3>() = J2_minimal.leftCols<3>();
+      J2.rightCols<4>() = J2_minimal.rightCols<3>() * J_lift_q;
 
       // if requested, provide minimal Jacobians
-      if (jacobiansMinimal != nullptr) {
-        if (jacobiansMinimal[2] != nullptr) {
-          Eigen::Map<Eigen::Matrix<double, 2, 6, Eigen::RowMajor> > J2_minimal_mapped(
-              jacobiansMinimal[2]);
-          J2_minimal_mapped = J2_minimal;
-        }
+      if (jacobiansMinimal != nullptr && jacobiansMinimal[2] != nullptr) {
+        Eigen::Map<Eigen::Matrix<double, 2, 6, Eigen::RowMajor> > J2_minimal_mapped(
+            jacobiansMinimal[2]);
+        J2_minimal_mapped = J2_minimal;
       }
     }
   }

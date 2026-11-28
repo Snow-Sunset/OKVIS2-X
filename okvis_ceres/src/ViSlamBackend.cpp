@@ -975,8 +975,61 @@ void ViSlamBackend::optimiseRealtimeGraph(
 
 
   // run the optimiser
-  realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_SCHUR;
+  realtimeGraph_.options_.trust_region_strategy_type = ::ceres::DOGLEG;
+  realtimeGraph_.options_.function_tolerance = 1.0e-4;
+  realtimeGraph_.options_.parameter_tolerance = 1.0e-6;
+  if (onlyNewestState) {
+    // Only the newest pose and speed/bias are variable (15-DoF); skip Schur elimination.
+    realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_QR;
+    realtimeGraph_.options_.linear_solver_ordering.reset();
+  } else {
+    // Explicit Schur ordering (group 0: landmarks, group 1: states/extrinsics/GPS) avoids
+    // Ceres running greedy MIS graph coloring on every Solve() in Preprocessor.
+    std::vector<double*> allParamBlocks;
+    realtimeGraph_.problem_->GetParameterBlocks(&allParamBlocks);
+    auto ordering = std::make_shared<::ceres::ParameterBlockOrdering>();
+    size_t numVariableLandmarks = 0;
+    for (const auto& lm : realtimeGraph_.landmarks_) {
+      double* ptr = lm.second.hPoint->parameters();
+      if (realtimeGraph_.problem_->HasParameterBlock(ptr)) {
+        ordering->AddElementToGroup(ptr, 0);
+        if (!realtimeGraph_.problem_->IsParameterBlockConstant(ptr)) {
+          ++numVariableLandmarks;
+        }
+      }
+    }
+    if (numVariableLandmarks > 0) {
+      for (double* ptr : allParamBlocks) {
+        if (!ordering->IsMember(ptr)) {
+          ordering->AddElementToGroup(ptr, 1);
+        }
+      }
+      realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_SCHUR;
+      realtimeGraph_.options_.linear_solver_ordering = std::move(ordering);
+    } else {
+      realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_QR;
+      realtimeGraph_.options_.linear_solver_ordering.reset();
+    }
+  }
   realtimeGraph_.optimise(numIter, numThreads, verbose);
+  if (!onlyNewestState) {
+    const auto& s = realtimeGraph_.summary_;
+    const double totalMs = s.total_time_in_seconds * 1000.0;
+    const double prepMs = s.preprocessor_time_in_seconds * 1000.0;
+    const double resMs = s.residual_evaluation_time_in_seconds * 1000.0;
+    const double jacMs = s.jacobian_evaluation_time_in_seconds * 1000.0;
+    const double linMs = s.linear_solver_time_in_seconds * 1000.0;
+    const double postMs = s.postprocessor_time_in_seconds * 1000.0;
+    const double minOverheadMs = std::max(0.0, totalMs - prepMs - resMs - jacMs - linMs - postMs);
+    LOG_EVERY_N(INFO, 50)
+        << "Realtime Ceres: total=" << totalMs << "ms"
+        << " (prep=" << prepMs << "ms, lin=" << linMs << "ms"
+        << ", jac=" << jacMs << "ms, res=" << resMs << "ms"
+        << ", min_other=" << minOverheadMs << "ms)"
+        << " | steps=" << s.num_successful_steps << "/" << s.num_unsuccessful_steps
+        << " | res_blocks=" << s.num_residual_blocks_reduced
+        << " eff_params=" << s.num_effective_parameters_reduced;
+  }
 
   // unfreeze if necessary
   if(onlyNewestState) {
