@@ -21,6 +21,7 @@
 #define INCLUDE_OKVIS_FRONTEND_HPP_
 
 #include <mutex>
+#include <optional>
 
 #include <okvis/Component.hpp>
 #include <okvis/ViFrontendInterface.hpp>
@@ -33,6 +34,8 @@
 
 /// \brief okvis Main namespace of this package.
 namespace okvis {
+
+namespace timing { class FrameTimings; }
 
 /**
  * @brief A frontend using BRISK features
@@ -81,11 +84,25 @@ class Frontend : public ViFrontendInterface {
                                  const okvis::kinematics::Transformation& T_WC,
                                  const std::vector<cv::KeyPoint> * keypoints) override final;
 
+  struct HfNetImageFeatures {
+    std::vector<cv::KeyPoint> keypoints;
+    cv::Mat descriptors;
+  };
+
+  /// Extract image-only features while image-time IMU measurements are still arriving.
+  std::vector<HfNetImageFeatures> extractHfNetFeatures(const MultiFrame& frame) const;
+
+  /// Associate the precomputed features using the image-time camera pose.
+  bool associateHfNetFeatures(size_t cameraIndex, const MultiFramePtr& frame,
+                             const kinematics::Transformation& T_WC,
+                             const std::vector<HfNetImageFeatures>& features);
+
   /// Attach immutable inference resources to an owned feature copy without extracting again.
   void prepareFrameForBackend(const std::shared_ptr<MultiFrame>& frame) const;
 
   /// Configure before starting image/backend workers.
-  void configureTemporalTracking(const FrontendParameters& parameters);
+  void configureTemporalTracking(const FrontendParameters& parameters,
+                                 std::optional<bool> enableCuda = std::nullopt);
 
   /// Feed the latest 3D landmark estimates of a processed frame's tracks to the LK
   /// prediction (VINS-Fusion predictPtsInNextFrame()). Thread-safe.
@@ -368,13 +385,15 @@ private:
    * @param[in]  currentFrameId         ID of the current frame that should be matched against
    *                                    keyframes.
    * @param[in]  loopClosureLandmarksToUseExclusively Use these landmarks exclusively, if supplied.
+   * @param[out] frameTimings           Optional local-map stage timings for the current frame.
    * @return The number of matches in total.
    */
   template<class CAMERA_GEOMETRY>
   int matchToMap(Estimator& estimator,
                  const okvis::ViParameters& params,
                  const uint64_t currentFrameId,
-                 const std::set<LandmarkId>* loopClosureLandmarksToUseExclusively = nullptr);
+                 const std::set<LandmarkId>* loopClosureLandmarksToUseExclusively,
+                 timing::FrameTimings* frameTimings = nullptr);
 
   /**
    * @brief Match the frames inside the multiframe to each other to initialise new landmarks.
@@ -491,14 +510,14 @@ private:
    */
   template<class CAMERA_GEOMETRY>
   int matchMotionStereo(Estimator &estimator, const okvis::ViParameters &params,
-                        const uint64_t currentFrameId, bool &rotationOnly);
+                        const uint64_t currentFrameId, bool &rotationOnly,
+                        timing::FrameTimings& timings);
 
   /// \brief Helper struct (internally) for landmarks to match.
   struct LandmarkToMatch {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     Eigen::Vector3d p_W; ///< 3D point in World coordinates.
     cv::Mat descriptors; ///< All its descriptors.
-    std::vector<KeypointIdentifier> kids; ///< All its observations.
     Eigen::Matrix3Xd e_W; ///< All directions in W-coords of the observations.
     Eigen::Matrix3Xd r_W; ///< Image centres of all the observations (W-coords).
     bool is3d = false; ///< Determine whether treated as 3D initialised.
@@ -518,7 +537,6 @@ private:
    * @param T_WS1 Pose guess.
    * @param landmarksToMatch Landmarks to be matched against.
    * @param numKeypoints Number of keypoints (in image im)
-   * @param pointMap Current map.
    * @param im The image idx.
    * @param multiFrame current multiFrame.
    * @param[out] distances Distances of landmarks.
@@ -535,7 +553,7 @@ private:
       const kinematics::Transformation& T_WS1,
       const AlignedMap<LandmarkId, LandmarkToMatch>& landmarksToMatch,
       size_t numKeypoints,
-      const MapPoints& pointMap, size_t im, const MultiFramePtr&  multiFrame,
+      size_t im, const MultiFramePtr& multiFrame,
       std::vector<double>& distances, std::vector<LandmarkId>& lmIds,
       AlignedVector<Eigen::Vector4d>& hps_W, std::vector<size_t>& ctrs,
       std::vector<double>& reprErrs) const;
@@ -552,7 +570,6 @@ private:
    * @param T_WS1 Pose guess.
    * @param landmarksToMatch Landmarks to be matched against.
    * @param numKeypoints Number of keypoints (in image im)
-   * @param pointMap Current map.
    * @param im The image idx.
    * @param multiFrame current multiFrame.
    * @param[out] distances Distances of landmarks.
@@ -568,25 +585,35 @@ private:
       const kinematics::Transformation& T_WS1,
       const AlignedMap<LandmarkId, LandmarkToMatch>& landmarksToMatch,
       size_t numKeypoints,
-      const MapPoints& pointMap, size_t im, const MultiFramePtr&  multiFrame,
+      size_t im, const MultiFramePtr& multiFrame,
       std::vector<double>& distances, std::vector<LandmarkId>& lmIds,
       AlignedVector<Eigen::Vector4d>& hps_W, std::vector<size_t>& ctrs) const;
 
   std::atomic_bool trackingLost_; ///< Is the tracking currently lost?
 
   FrontendParameters temporalParameters_{};
+  bool frameTimingsEnabled_ = false;
   std::vector<std::unique_ptr<TemporalFeatureTracker>> temporalTrackers_;
+  using TrackPoints = std::map<uint64_t, Eigen::Vector3d>;
+  std::mutex trackPointFeedbackMutex_;
+  std::vector<std::shared_ptr<const TrackPoints>> pendingTrackPointFeedback_;
   std::shared_ptr<HfNetExtractor> hfNetExtractor_;
 
   /// Camera-aware BRISK setup for one camera. Caller holds featureDetectorMutexes_[cameraIndex].
   void prepareExtractor(size_t cameraIndex, const std::shared_ptr<okvis::MultiFrame>& frameOut,
                         const okvis::kinematics::Transformation& T_WC);
+  HfNetImageFeatures extractHfNetImage(const cv::Mat& image) const;
+  bool detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& frameOut,
+                             const kinematics::Transformation& T_WC,
+                             const std::vector<HfNetImageFeatures>* features);
   /// Distribute track-ID -> world point estimates to all per-camera trackers.
-  void submitTrackPoints(const std::map<uint64_t, Eigen::Vector3d>& points);
+  /// Apply queued backend feedback while holding the camera's detector mutex.
+  void applyTrackPointFeedback(size_t cameraIndex);
 
   template<class CAMERA_GEOMETRY>
   int matchTemporalTracks(Estimator& estimator, const ViParameters& params,
-                          uint64_t currentFrameId, bool& rotationOnly);
+                          uint64_t currentFrameId, bool& rotationOnly,
+                          timing::FrameTimings& timings);
 
   /// \brief Hacky: remember which CNNs are running on what frame.
   std::map<StateId,std::vector<std::thread*>> cnnThreads_;

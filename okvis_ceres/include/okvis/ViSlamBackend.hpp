@@ -21,6 +21,7 @@
 
 #include <mutex>
 #include <atomic>
+#include <optional>
 
 #include <okvis/PlaneMap.hpp>
 #include <okvis/ViGraphEstimator.hpp>
@@ -30,6 +31,8 @@
 
 /// \brief okvis Main namespace of this package.
 namespace okvis {
+
+namespace timing { class FrameTimings; }
 
 //! The estimator class
 /*!
@@ -49,7 +52,11 @@ class ViSlamBackend //: public VioBackendInterface
   /**
    * @brief The default constructor.
    */
-  ViSlamBackend() {
+  ViSlamBackend() : ViSlamBackend(std::nullopt) {}
+
+  /// Select realtime CUDA explicitly, or use OKVIS_CERES_CUDA when omitted.
+  explicit ViSlamBackend(std::optional<bool> realtimeCudaRequested)
+      : realtimeCudaRequested_(realtimeCudaRequested) {
     needsFullGraphOptimisation_ = false;
     isLoopClosing_ = false;
     isLoopClosureAvailable_ = false;
@@ -233,11 +240,12 @@ class ViSlamBackend //: public VioBackendInterface
    * @param numImuFrames Number of frames in IMU window.
    * @param affectedFrames Frames with added or removed pose graph edges.
    * @param expand Whether or not to allow the strategy to branch out to include new keyframes.
+   * @param timings Optional stage timings for the current frame.
    * @return True if successful.
    */
   bool applyStrategy(size_t numKeyframes, size_t numLoopClosureFrames, size_t numImuFrames,
                      std::set<StateId> & affectedFrames,
-                     bool expand = true);
+                     bool expand = true, timing::FrameTimings* timings = nullptr);
 
   /**
    * @brief Start ceres optimisation of the realtime problem.
@@ -247,10 +255,12 @@ class ViSlamBackend //: public VioBackendInterface
    * @param[in] verbose Print out optimization progress and result, if true.
    * @param[in] onlyNewestState Whether to only optimise the newest states (landmarks also fixed).
    * @param[in] isInitialised If false, will soft-constrain the position to the on of State ID 1.
+   * @param[out] timings Optional stage timings for the current frame.
    */
   void optimiseRealtimeGraph(
       int numIter, std::vector<StateId>& updatedStates,
-      int numThreads = 1, bool verbose = false, bool onlyNewestState = false, bool isInitialised = true);
+      int numThreads = 1, bool verbose = false, bool onlyNewestState = false,
+      bool isInitialised = true, timing::FrameTimings* timings = nullptr);
 
   /**
    * @brief Set a time limit for the realtime problem optimisation process.
@@ -284,6 +294,33 @@ class ViSlamBackend //: public VioBackendInterface
    * @return True if successful.
    */
   bool getLandmark(LandmarkId landmarkId, okvis::MapPoint2& mapPoint) const;
+
+  struct LandmarkEstimate {
+    Eigen::Matrix<double, 4, 1, Eigen::DontAlign> point;
+    size_t numObservations;
+    bool isInitialised;
+    double quality;
+    int classification;
+  };
+
+  /// Read geometry and metadata without copying the landmark's observations.
+  bool getLandmarkEstimate(LandmarkId id, LandmarkEstimate& estimate) const;
+
+  struct LandmarkForMatching {
+    LandmarkId id;
+    LandmarkEstimate estimate;
+    size_t firstObservation;
+  };
+
+  /// Snapshot the real-time map in landmark and keypoint order for both cameras.
+  void getLandmarkMatchingData(std::vector<LandmarkForMatching>& landmarks,
+                               std::vector<KeypointIdentifier>& observations) const;
+
+  /// Copy landmark positions in ID order for graph publication.
+  void getLandmarkPositions(MapPointVector& landmarks, bool includeLatestState = false) const;
+
+  /// Copy the state's live observation keys in camera and keypoint order.
+  void getObservedKeypoints(StateId id, std::vector<KeypointIdentifier>& keypoints) const;
 
   /**
    * @brief Get a copy of all the landmarks as a PointMap.
@@ -615,6 +652,10 @@ class ViSlamBackend //: public VioBackendInterface
   double overlapFraction(const MultiFramePtr frameA,
                                 const MultiFramePtr frameB) const;
 
+  /// Compare against multiple frames using the same reference coverage mask.
+  std::vector<double> overlapFractions(const MultiFramePtr& frame,
+                                       const std::vector<MultiFramePtr>& candidates) const;
+
   /// \brief Get the set of key frame IDs.
   /// \return The set of key frame IDs.
   const std::set<StateId>& keyFrames() const {return keyFrames_;}
@@ -629,7 +670,9 @@ class ViSlamBackend //: public VioBackendInterface
 
   /// \brief Eliminate IMU frames that are too much (that are not keyframes).
   /// \param numImuFrames Number of IMU frames to keep.
-  void eliminateImuFrames(size_t numImuFrames, std::set<StateId> & affectedFrames);
+  void eliminateImuFrames(size_t numImuFrames, timing::FrameTimings& timings);
+
+  bool realtimeCudaFailed_ = false;
 
   /// GPS STUFF COMES HERE...
 
@@ -750,6 +793,8 @@ private:
   std::set<StateId> imuFrames_; ///< All the current IMU frames.
   std::set<StateId> keyFrames_; ///< All the current keyframes.
   ///
+
+  const std::optional<bool> realtimeCudaRequested_;
 
   // underlying graphs;
   ViGraphEstimator realtimeGraph_; ///< The realtime estimator.

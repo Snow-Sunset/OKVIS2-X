@@ -17,7 +17,9 @@
  * @author Andreas Forster
  */
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <map>
 
 #include <pthread.h>
@@ -42,15 +44,17 @@ namespace okvis
 
 static const int cameraInputQueueSize = 12;
 
-// overlap of imu data before and after two consecutive frames [seconds]:
-static const double imuTemporalOverlap = 0.02;
+// History before the first image and propagation anchor, in seconds.
+static constexpr double imuHistoryMargin = 0.02;
 
 // Constructor.
 ThreadedSlam::ThreadedSlam(ViParameters &parameters, std::string dBowDir, se::SubMapConfig subMapConfig) :
   visualizer_(parameters),
   hasStarted_(false),
+  estimator_(parameters.enable_cuda),
   frontend_(parameters.nCameraSystem.numCameras(), dBowDir),
   parameters_(parameters),
+  frameTimingsEnabled_(parameters.enable_cuda.value_or(timing::FrameTimings::loggingEnabled())),
   submapConfig_(subMapConfig),
   useAlignmentFactors_(submapConfig_.useMap2LiveFactors)
 {
@@ -91,7 +95,11 @@ void ThreadedSlam::init()
   frontend_.setBriskMatchingThreshold(parameters_.frontend.matching_threshold);
   frontend_.setBriskDetectionMaximumKeypoints(size_t(parameters_.frontend.max_num_keypoints));
   frontend_.setKeyframeInsertionOverlapThreshold(float(parameters_.frontend.keyframe_overlap));
-  frontend_.configureTemporalTracking(parameters_.frontend);
+  frontend_.configureTemporalTracking(parameters_.frontend, parameters_.enable_cuda);
+  if (parameters_.enable_cuda.has_value()) {
+    LOG(INFO) << "Configuration enable_cuda=" << (*parameters_.enable_cuda ? "true" : "false")
+              << " (HFNet CUDA postprocessing, realtime Ceres CUDA and frame timing)";
+  }
 
   if (parameters_.estimator.memory_bounded) {
     estimator_.configureInMemoryHistory();
@@ -597,10 +605,11 @@ bool ThreadedSlam::processPendingSubmapAlignments() {
 
 void ThreadedSlam::flushPendingUpdates() {
   if (backendStarted_) {
-    // At EOF a trailing image may lack the required IMU look-ahead. It was never
+    // At EOF a trailing image may lack IMU coverage. It was never
     // admitted, so report its removal separately from draining accepted work.
     size_t unadmitted = pendingTrackingFrame_ ? 1 : 0;
     pendingTrackingFrame_.reset();
+    pendingHfNetFeatures_.clear();
     std::vector<CameraMeasurement> trailing;
     while (cameraMeasurementsReceived_.PopNonBlocking(&trailing)) ++unadmitted;
     if (unadmitted) {
@@ -619,13 +628,15 @@ void ThreadedSlam::flushPendingUpdates() {
     // The last complete image might have arrived during an active solve. Retry
     // this single unadmitted endpoint at EOF, after draining accepted work. This
     // preserves a final trajectory endpoint without buffering old online jobs.
-    if (finalTrackingFrame_ && !backendStop_) {
-      const auto endpoint = std::move(finalTrackingFrame_);
+    if (finalTrackingFrame_.frame && !backendStop_) {
+      auto endpoint = std::move(finalTrackingFrame_);
       lock.unlock();
-      auto backendFrame = copyTrackingFrame(endpoint);
+      endpoint.frame = copyTrackingFrame(endpoint.frame);
       lock.lock();
       if (backendException_) std::rethrow_exception(backendException_);
-      backendFrames_.push_back({std::move(backendFrame)});
+      if (frameTimingsEnabled_) endpoint.queuedAt = timing::FrameTimings::Clock::now();
+      endpoint.finalDrain = true;
+      backendFrames_.push_back(std::move(endpoint));
       backendAcceptedFrames_.fetch_add(1);
       backendCondition_.notify_all();
       backendCondition_.wait(lock, [&]() {
@@ -648,6 +659,11 @@ bool ThreadedSlam::processFrame() {
   return processBackendFrame();
 }
 
+void ThreadedSlam::BackendTiming::log(const MultiFrame& frame, const char* status) const {
+  stages.logBackend(frame.timestamp().toNSec(), frame.id(), status, finalDrain,
+                    frameStart, backendStart, queuedAt);
+}
+
 bool ThreadedSlam::processBackendFrame() {
   std::lock_guard<std::recursive_mutex> owner(backendOwnerMutex_);
   // Process completed submaps even while cameras are idle or have stopped.
@@ -661,47 +677,71 @@ bool ThreadedSlam::processBackendFrame() {
   kinematics::Transformation T_WS;
   SpeedAndBias speedAndBias;
 
-  bool ranDetection = backendStarted_; // The tracking thread supplied owned BRISK features.
-  if(firstFrame_) {
-    // in the very beginning, we need to wait for the IMU
-    if(parameters_.imu.use && !imuMeasurementsReceived_.getCopyOfFront(&imuMeasurement)) {
-      return false;
+  const bool independent = backendStarted_;
+  bool ranDetection = independent; // The tracking thread supplied owned features.
+  BackendTiming frameTiming(frameTimingsEnabled_);
+  timing::FrameTimings frontendTimings(frameTiming.stages.enabled() && !independent);
+  auto& inputTimings = independent ? frameTiming.stages : frontendTimings;
+  const auto attemptStart = frameTiming.stages.now();
+  if (firstFrame_ && parameters_.imu.use
+      && !imuMeasurementsReceived_.getCopyOfFront(&imuMeasurement)) {
+    return false;
+  }
+  if (!getNextFrame(multiFrame)) {
+    if (!firstFrame_) {
+      if (optimisationThread_.joinable()) optimisationThread_.join();
+      if (frontend_.processPendingLoopClosures(estimator_, parameters_)) {
+        hasAlignmentUpdates_ = true;
+        return true;
+      }
     }
-
-    // now get the frames (synchronised timestamp)
-    if(!getNextFrame(multiFrame)) {
-      return false;
-    }
-
-    if(parameters_.imu.use) {
-      if(multiFrame->timestamp()-Duration(imuTemporalOverlap) <= imuMeasurement.timeStamp) {
+    return false;
+  }
+  frameTiming.frameStart = attemptStart;
+  if (independent) {
+    frameTiming.backendStart = frameTiming.stages.now();
+    frameTiming.queuedAt = activeBackendFrame_.queuedAt;
+    frameTiming.frameStart = activeBackendFrame_.frameStart;
+    frameTiming.finalDrain = activeBackendFrame_.finalDrain;
+  } else if (frontendTimings.enabled()) {
+    frontendTimings.record("assemble_frame",
+        timing::FrameTimings::milliseconds(frontendTimings.now() - attemptStart));
+  }
+  const auto logFrontend = [&](const char* status, bool frontendOnly) {
+    frontendTimings.logCoupledFrontend(multiFrame->timestamp().toNSec(), status,
+                                       attemptStart, frontendOnly);
+  };
+  const auto inputStartedAt = inputTimings.now();
+  const Time imageTime = multiFrame->timestamp();
+  if (parameters_.imu.use) {
+    if (firstFrame_) {
+      if (imageTime - Duration(imuHistoryMargin) <= imuMeasurement.timeStamp) {
         // that's bad, we have frames without IMU measurements. Discard too old frames
         LOG(WARNING) << "startup: dropping frame because IMU measurements are newer, t="
                      << imuMeasurement.timeStamp;
         consumeBackendFrame();
+        inputTimings.record("prepare_input",
+            timing::FrameTimings::milliseconds(inputTimings.now() - inputStartedAt));
+        if (independent) frameTiming.log(*multiFrame, "startup_imu_too_new");
+        else logFrontend("startup_imu_too_new", true);
         return false;
       }
 
-      // also make sure we have enough IMU measuerements
-      if(!imuMeasurementsReceived_.getCopyOfBack(&imuMeasurement)) {
-        return false;
-      }
-      if(imuMeasurement.timeStamp < multiFrame->timestamp() + Duration(imuTemporalOverlap)) {
+      // Keep startup queued until both ends of its IMU interval are available.
+      if (!imuMeasurementsReceived_.getCopyOfBack(&imuMeasurement)
+          || imuMeasurement.timeStamp < imageTime) {
         return false; // wait for more IMU measurements
       }
-
-      // now get all relevant IMU measurements we have received thus far
-      do {
-        if(imuMeasurementsReceived_.PopNonBlocking(&imuMeasurement))
-        {
-          imuMeasurementDeque_.push_back(imuMeasurement);
-        } else {
-          return false;
-        }
-      } while(imuMeasurementDeque_.back().timeStamp
-              < multiFrame->timestamp() + Duration(imuTemporalOverlap));
     }
 
+    // Keep the sample at or immediately after the image for end-time interpolation.
+    while (imuMeasurementDeque_.empty() || imuMeasurementDeque_.back().timeStamp < imageTime) {
+      if (shutdown_ || !imuMeasurementsReceived_.PopNonBlocking(&imuMeasurement)) return false;
+      imuMeasurementDeque_.push_back(imuMeasurement);
+    }
+  }
+
+  if (firstFrame_) {
     lidarConsumerTimeNs_.store(multiFrame->timestamp().toNSec(), std::memory_order_relaxed);
     lidarMeasurementsReceived_.PopBefore(multiFrame->timestamp(), nullptr);
 
@@ -719,33 +759,10 @@ bool ThreadedSlam::processBackendFrame() {
     }
 
     firstFrame_ = false;
-  } else {
-    // wait for next frame
-    if(!getNextFrame(multiFrame)) {
-      if(optimisationThread_.joinable()) {
-        // in the very beginning, we can't join because it was not started
-        optimisationThread_.join();
-      }
-      if (frontend_.processPendingLoopClosures(estimator_, parameters_)) {
-        hasAlignmentUpdates_ = true;
-        return true;
-      }
-      return false;
-    }
-    // now get all relevant IMU measurements we have received thus far
-    if(parameters_.imu.use) {
-      while(!shutdown_ && imuMeasurementDeque_.back().timeStamp <
-            multiFrame->timestamp() + Duration(imuTemporalOverlap))
-      {
-        if(imuMeasurementsReceived_.PopNonBlocking(&imuMeasurement))
-        {
-          imuMeasurementDeque_.push_back(imuMeasurement);
-        } else {
-          return false;
-        }
-      }
-    }
   }
+  inputTimings.record("prepare_input",
+      timing::FrameTimings::milliseconds(inputTimings.now() - inputStartedAt));
+  auto predictionTiming = inputTimings.measure("pose_prediction");
   if (!lastOptimisedState_.id.isInitialised()) {
     // initial state
     if (parameters_.imu.use) {
@@ -760,9 +777,11 @@ bool ThreadedSlam::processBackendFrame() {
       T_WC.set(T_WC.r(), T_WC.q() * Eigen::Quaterniond(-sqrt(2), sqrt(2), 0, 0));
       T_WS = T_WC * parameters_.nCameraSystem.T_SC(0)->inverse();
     }
+    predictionTiming.stop();
 
     // detection -- needed to check if we can start up
     if (!ranDetection) {
+      auto stage = frontendTimings.measure("detect_describe");
       TimerSwitchable detectTimer("1 DetectAndDescribe");
       if(parameters_.frontend.parallelise_detection) {
         std::vector<std::shared_ptr<std::thread>> detectionThreads;
@@ -795,6 +814,8 @@ bool ThreadedSlam::processBackendFrame() {
       LOG(WARNING) << "Not enough keypoints (" << multiFrame->numKeypoints()
                    << ") -- cannot initialise yet.";
       consumeBackendFrame();
+      if (independent) frameTiming.log(*multiFrame, "insufficient_keypoints");
+      else logFrontend("insufficient_keypoints", true);
       return false;
     }
     ranDetection = true;
@@ -826,6 +847,8 @@ bool ThreadedSlam::processBackendFrame() {
         T_WS.set(T_WS.r() + dr, T_WS.q() * Eigen::Quaterniond(daa));
       }
     }
+    predictionTiming.stop();
+    auto sensorTiming = inputTimings.measure("collect_gps_lidar_depth");
     // now also get all relevant GPS measurements received thus far
     while(!shutdown_ && !gpsMeasurementsReceived_.Empty() && gpsMeasurementsReceived_.queue_.front().timeStamp < multiFrame->timestamp())
     {
@@ -862,6 +885,7 @@ bool ThreadedSlam::processBackendFrame() {
 
   // detection
   if(!ranDetection) {
+    auto stage = frontendTimings.measure("detect_describe");
     TimerSwitchable detectTimer("1 DetectAndDescribe");
     if(parameters_.frontend.parallelise_detection) {
       std::vector<std::shared_ptr<std::thread>> detectionThreads;
@@ -891,18 +915,25 @@ bool ThreadedSlam::processBackendFrame() {
     if(!frontend_.isInitialized() && multiFrame->numKeypoints() < 15) {
       LOG(WARNING) << "Not enough keypoints (" << multiFrame->numKeypoints()
                    << ") -- cannot initialise yet.";
+      stage.stop();
+      logFrontend("insufficient_keypoints", true);
       return true;
     }
     detectTimer.stop();
   }
+  logFrontend("complete", false);
+  if (!independent) frameTiming.backendStart = frameTiming.stages.now();
+  auto& stages = frameTiming.stages;
 
   // IMPORTANT: the matcher needs the optimiser to be finished:
   if(optimisationThread_.joinable()) {
+    auto stage = stages.measure("wait_previous_optimisation");
     // in the very beginning, we can't join because it was not started
     optimisationThread_.join();
   }
 
   // now store last optimised state for later use
+  auto refreshTiming = stages.measure("refresh_state_and_trim_imu");
   if (estimator_.numFrames() > 0) {
     const StateId currentId = estimator_.currentStateId();
     lastOptimisedState_.T_WS = estimator_.pose(currentId);
@@ -926,31 +957,26 @@ bool ThreadedSlam::processBackendFrame() {
   }
 
   // remove imuMeasurements from deque
-  if (estimator_.numFrames() > 0) {
-    if(parameters_.imu.use) {
-      while (!shutdown_
-             && (imuMeasurementDeque_.front().timeStamp
-                 < lastOptimisedState_.timestamp - Duration(imuTemporalOverlap))) {
-        auto imuMeasurement = imuMeasurementDeque_.front();
-        imuMeasurementDeque_.pop_front();
-        if (imuMeasurementDeque_.empty()
-            || (imuMeasurementDeque_.front().timeStamp
-                > lastOptimisedState_.timestamp - Duration(imuTemporalOverlap))) {
-          imuMeasurementDeque_.push_front(imuMeasurement); // re-add
-          break; // finished popping
-        }
-      }
+  if (parameters_.imu.use && lastOptimisedState_.id.isInitialised()) {
+    const Time keepFrom = lastOptimisedState_.timestamp - Duration(imuHistoryMargin);
+    while (imuMeasurementDeque_.size() > 1 && imuMeasurementDeque_[1].timeStamp <= keepFrom) {
+      imuMeasurementDeque_.pop_front();
     }
   }
+  refreshTiming.stop();
 
   // start the matching
   Time matchingStart = Time::now();
   TimerSwitchable matchTimer("2 Match");
   bool asKeyframe = false;
 
-  if (!estimator_.addStates(multiFrame, imuMeasurementDeque_, asKeyframe)) {
+  auto addStateTiming = stages.measure("add_state");
+  const bool stateAdded = estimator_.addStates(multiFrame, imuMeasurementDeque_, asKeyframe);
+  addStateTiming.stop();
+  if (!stateAdded) {
     LOG(ERROR)<< "Failed to add state! will drop multiframe.";
     matchTimer.stop();
+    frameTiming.log(*multiFrame, "add_state_failed");
     return true;
   }
   else{
@@ -960,6 +986,7 @@ bool ThreadedSlam::processBackendFrame() {
 
     if(useAlignmentFactors_)
     {
+      auto alignmentTiming = stages.measure("live_alignment");
       TimerSwitchable tProcessLiveDepthLidar("8 Processing data for map-to-frame factors");
 
       // Motion Compensation of LiDAR Point Cloud
@@ -970,17 +997,23 @@ bool ThreadedSlam::processBackendFrame() {
           LidarMotionUndistortion motionUndistortion(lastOptimisedState_, T_WS_live, T_SD_,
                                                     lidarMeasurementDeque_, imuMeasurementDeque_);
 
+          auto deskewTiming = stages.measure("lidar_deskew");
           TimerSwitchable tLiveUndistortion("8.1 Live undistortion");
           const bool deskewed = motionUndistortion.deskew();
-          tLiveUndistortion.stop();          
+          tLiveUndistortion.stop();
+          deskewTiming.stop();
 
+          auto filterTiming = stages.measure("lidar_filter");
           TimerSwitchable tFilterObserved("8.2 Filter observed points");
           size_t observed_points = 0;
           bool overlapEvaluated = false;
           if (deskewed && submapConfig_.usePointToPlaneFactors) {
             // Spread the bounded search pool across occupied spatial voxels,
             // expanding it when the initial pool yields too few valid planes.
-            motionUndistortion.voxelDownsample(submapConfig_.voxelGridResolution);
+            {
+              auto stage = stages.measure("lidar_voxel_candidates");
+              motionUndistortion.voxelDownsample(submapConfig_.voxelGridResolution);
+            }
             auto& candidates = motionUndistortion.deskewedDownsampledPointCloud();
             overlapEvaluated = !candidates.empty();
             const size_t maximum = submapConfig_.lidarMaxPlaneCandidates
@@ -992,7 +1025,7 @@ bool ThreadedSlam::processBackendFrame() {
             observed_points = motionUndistortion.filterPlaneCandidates(previousPlaneMap_,
                 estimator_.pose(StateId(previousSubmapId_)), submapConfig_.sensorError,
                 initial, maximum, submapConfig_.numSubmapFactors,
-                submapConfig_.voxelGridResolution, &stats);
+                submapConfig_.voxelGridResolution, &stats, &stages);
             LOG_EVERY_N(INFO, 100) << "Live LiDAR plane candidates: initial " << stats.initial
                                   << ", maximum " << stats.maximum << ", queried " << stats.queried
                                   << ", expanded " << stats.expanded << ", valid " << observed_points;
@@ -1024,37 +1057,48 @@ bool ThreadedSlam::processBackendFrame() {
               noOverlapCounter_ = 0;
           }
           tFilterObserved.stop();
+          filterTiming.stop();
 
+          auto downsampleTiming = stages.measure("lidar_downsample");
           TimerSwitchable tDownsampling("8.3 Downsampling");
           if (submapConfig_.usePointToPlaneFactors)
             motionUndistortion.randomDownsample(submapConfig_.numSubmapFactors);
           else
             motionUndistortion.downsample(submapConfig_.numSubmapFactors, submapConfig_.voxelGridResolution);
           tDownsampling.stop();
+          downsampleTiming.stop();
           
           if(alignmentPublishCallback_){
             alignmentPublishCallback_(multiFrame->timestamp(), T_WS_live, motionUndistortion.deskewedDownsampledPointCloud(), false);
           } 
           // Also add LiDAR Factors (live factors only)
           std::vector<float> sensorErrors(motionUndistortion.deskewedDownsampledPointCloud().size(), submapConfig_.sensorError);
-          if (!sensorErrors.empty()) estimator_.addSubmapAlignmentConstraints(
-                  previousSubmap_, previousSubmapId_, multiFrame->id(),
-                  motionUndistortion.deskewedDownsampledPointCloud(), sensorErrors, true, "Tukey",
-                  previousPlaneMap_, submapConfig_.usePointToPlaneFactors);
+          if (!sensorErrors.empty()) {
+            auto stage = stages.measure("add_lidar_factors");
+            estimator_.addSubmapAlignmentConstraints(
+                previousSubmap_, previousSubmapId_, multiFrame->id(),
+                motionUndistortion.deskewedDownsampledPointCloud(), sensorErrors, true, "Tukey",
+                previousPlaneMap_, submapConfig_.usePointToPlaneFactors);
+          }
         }
       }
       else {
+        auto depthTiming = stages.measure("prepare_live_depth");
         std::vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f>> livePoints;
         std::vector<float> liveSigmas;
         computeLiveDepthMeasurements(T_WS_live, multiFrame->timestamp(), livePoints, liveSigmas);
+        depthTiming.stop();
 
         if (livePoints.size() > 0.05*submapConfig_.numSubmapFactors) {
           if(alignmentPublishCallback_){
             alignmentPublishCallback_(multiFrame->timestamp(), T_WS_live, livePoints, false);
           }
 
-          estimator_.addSubmapAlignmentConstraints(previousSubmap_, previousSubmapId_, multiFrame->id(),
-                                                    livePoints, liveSigmas, false, "Tukey");
+          {
+            auto stage = stages.measure("add_depth_factors");
+            estimator_.addSubmapAlignmentConstraints(previousSubmap_, previousSubmapId_, multiFrame->id(),
+                                                      livePoints, liveSigmas, false, "Tukey");
+          }
           float sigmaMean = 0;
           for (size_t ii = 0; ii < liveSigmas.size(); ii++) {
             sigmaMean += liveSigmas[ii];
@@ -1083,21 +1127,28 @@ bool ThreadedSlam::processBackendFrame() {
   }
 
   // call the matcher
-  if(!frontend_.dataAssociationAndInitialization(
-        estimator_, parameters_, multiFrame, kfPrior, &asKeyframe) && !frontend_.isInitialized()) {
+  auto associationTiming = stages.measure("visual_association");
+  const bool associated = frontend_.dataAssociationAndInitialization(
+      estimator_, parameters_, multiFrame, kfPrior, &asKeyframe);
+  associationTiming.stop();
+  if(!associated && !frontend_.isInitialized()) {
     LOG(WARNING) << "Not enough matches, cannot initialise";
     frontend_.clear();
     estimator_.clear();
     lastOptimisedState_ = State{};
     preLastOptimisedState_ = State{};
     publishTrackingSnapshot(); // Invalidate the old map with a newer feedback version.
+    frameTiming.log(*multiFrame, "insufficient_matches");
     return false;
   }
   estimator_.setKeyframe(StateId(multiFrame->id()), asKeyframe);
   matchTimer.stop();
 
   // Add GPS Measurements
+  auto gpsTiming = stages.measure("add_gps");
   estimator_.addGpsMeasurementsOnAllGraphs(gpsMeasurementDeque_, imuMeasurementDeque_);
+  gpsTiming.stop();
+  auto trimTiming = stages.measure("trim_sensor_buffers");
 
   // remove gpsMeasurements from deque
   while(!shutdown_ && !gpsMeasurementDeque_.empty() && gpsMeasurementDeque_.front().timeStamp < multiFrame->timestamp() )
@@ -1115,15 +1166,28 @@ bool ThreadedSlam::processBackendFrame() {
   while(!shutdown_ && !depthMeasurementDeque_.empty() && depthMeasurementDeque_.front().timeStamp <= multiFrame->timestamp() ) {
     depthMeasurementDeque_.pop_front();
   }
+  trimTiming.stop();
 
-  processPendingSubmapAlignments();
+  {
+    auto stage = stages.measure("apply_submap_alignments");
+    processPendingSubmapAlignments();
+  }
 
   // start optimise, publish&visualise, marginalise:
+  auto prepareOptimisationTiming = stages.measure("prepare_realtime_optimisation");
   Eigen::Vector3d gyr(0,0,0);
-  auto riter = imuMeasurementDeque_.rbegin();
-  while(riter!=imuMeasurementDeque_.rend() && riter->timeStamp > multiFrame->timestamp()) {
-    gyr = riter->measurement.gyroscopes;
-    ++riter;
+  const auto rightImu = std::lower_bound(imuMeasurementDeque_.cbegin(), imuMeasurementDeque_.cend(),
+      imageTime, [](const ImuMeasurement& sample, const Time& time) {
+        return sample.timeStamp < time;
+      });
+  if (rightImu != imuMeasurementDeque_.cend()) {
+    gyr = rightImu->measurement.gyroscopes;
+    if (rightImu->timeStamp > imageTime && rightImu != imuMeasurementDeque_.cbegin()) {
+      const auto& leftImu = *std::prev(rightImu);
+      const double weight = (imageTime - leftImu.timeStamp).toSec()
+                          / (rightImu->timeStamp - leftImu.timeStamp).toSec();
+      gyr = ((1.0 - weight) * leftImu.measurement.gyroscopes + weight * gyr).eval();
+    }
   }
   Time now = Time::now();
   double dt = parameters_.estimator.realtime_time_limit-(now-matchingStart).toSec();
@@ -1138,9 +1202,11 @@ bool ThreadedSlam::processBackendFrame() {
   // asynchronous sensor propagation. It is carried only with the in-flight
   // update and released once all consumers finish; no per-frame history is kept.
   ImuMeasurementDeque frameImuMeasurements = imuMeasurementDeque_;
-  if (!backendStarted_) {
+  prepareOptimisationTiming.stop();
+  if (!independent) {
     optimisationThread_ = std::thread(&ThreadedSlam::optimisePublishMarginalise,
-                                      this, multiFrame, gyr, std::move(frameImuMeasurements));
+                                      this, multiFrame, gyr, std::move(frameImuMeasurements),
+                                      std::move(frameTiming));
   }
 
   // kick off posegraph optimisation, if needed, too...
@@ -1150,39 +1216,48 @@ bool ThreadedSlam::processBackendFrame() {
     }
     //std::cout << "launching full graph optimisation" << std::endl;
     // hack: call full graph optimisation
-    fullGraphOptimisationThread_ = std::thread(
-          &ViSlamBackend::optimiseFullGraph, &estimator_,
-          parameters_.estimator.full_graph_iterations,
-          std::ref(posegraphOptimisationSummary_),
-          parameters_.estimator.full_graph_num_threads, false);
+    fullGraphOptimisationThread_ = std::thread([this, timestamp = multiFrame->timestamp()] {
+      timing::FrameTimings workerTimings(frameTimingsEnabled_);
+      auto solveTiming = workerTimings.measure("optimise_full_graph");
+      estimator_.optimiseFullGraph(parameters_.estimator.full_graph_iterations,
+                                   posegraphOptimisationSummary_,
+                                   parameters_.estimator.full_graph_num_threads, false);
+      solveTiming.stop();
+      workerTimings.logFullGraph(timestamp.toNSec());
+    });
   }
 
   // LocalMapping-style ownership: the independent backend performs its complete
   // sliding-window update on this thread. Apart from bounding active work to one,
   // this lets backendLoop report solver failures and clean up instead of allowing
   // an uncaught exception in a transient optimisation thread to terminate the app.
-  if (backendStarted_)
-    optimisePublishMarginalise(multiFrame, gyr, std::move(frameImuMeasurements));
+  if (independent)
+    optimisePublishMarginalise(multiFrame, gyr, std::move(frameImuMeasurements),
+                              std::move(frameTiming));
 
   return true;
 }
 
 void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
                                               const Eigen::Vector3d& gyroReading,
-                                              ImuMeasurementDeque frameImuMeasurements) {
+                                              ImuMeasurementDeque frameImuMeasurements,
+                                              BackendTiming frameTiming) {
   kinematics::Transformation T_WS;
   SpeedAndBias speedAndBiases;
   const size_t numCameras = parameters_.nCameraSystem.numCameras();
   std::optional<PublicationData> pendingPublication;
+  auto& stages = frameTiming.stages;
 
   // optimise (if initialised)
+  auto solveTiming = stages.measure("optimise_realtime_graph");
   TimerSwitchable optimiseTimer("3 Optimise");
   std::vector<StateId> updatedStatesRealtime;
   estimator_.optimiseRealtimeGraph(
       parameters_.estimator.realtime_max_iterations, updatedStatesRealtime,
       parameters_.estimator.realtime_num_threads,
-      false, false, frontend_.isInitialized());
+      false, false, frontend_.isInitialized(), &stages);
   optimiseTimer.stop();
+  solveTiming.stop();
 
   // import pose graph optimisation
   std::vector<StateId> updatedStatesSync;
@@ -1190,12 +1265,14 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
     OKVIS_ASSERT_TRUE(Exception,
                       !estimator_.isLoopClosing(),
                       "loop closure available, but still loop closing -- bug")
+    auto stage = stages.measure("import_full_graph");
     TimerSwitchable synchronisationTimer("5 Import full optimisation");
     estimator_.synchroniseRealtimeAndFullGraph(updatedStatesSync);
     synchronisationTimer.stop();
   }
 
   // prepare for publishing
+  auto publicationTiming = stages.measure("prepare_publication");
   TimerSwitchable publishTimer("4 Prepare publishing");
   T_WS = estimator_.pose(StateId(multiFrame->id()));
   speedAndBiases = estimator_.speedAndBias(StateId(multiFrame->id()));
@@ -1281,7 +1358,8 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
       ImuMeasurementDeque imuMeasurements = isCurrentState ? frameImuMeasurements : ImuMeasurementDeque{};
       const Eigen::Vector3d omega_S = isCurrentState ? state.omega_S : Eigen::Vector3d::Zero();
       std::set<StateId> observedIds;
-      estimator_.getObservedIds(id, observedIds);
+      if (isCurrentState) observedIds = state.covisibleFrameIds;
+      else estimator_.getObservedIds(id, observedIds);
       AlignedVector<Eigen::Vector3d> gpsPoints;
       estimator_.gpsMeasurements(id, gpsPoints);
       (*publicationData.updatedStates)[id] = State{T_WS, speedAndBias.head<3>(),
@@ -1321,16 +1399,8 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
     affectedStates_.clear();
 
     // landmarks:
-    publicationData.landmarksPublish.reset(new MapPointVector());
-    MapPoints landmarks;
-    estimator_.getLandmarks(landmarks);
-    publicationData.landmarksPublish->reserve(landmarks.size());
-    for(const auto & lm : landmarks) {
-      auto latestObservedFrameId = *lm.second.observations.rbegin();
-      publicationData.landmarksPublish->push_back(
-            MapPoint(lm.first.value(), lm.second.point, lm.second.quality,
-                     latestObservedFrameId.getFrameId()));
-    }
+    publicationData.landmarksPublish = std::make_shared<MapPointVector>();
+    estimator_.getLandmarkPositions(*publicationData.landmarksPublish, true);
 
     // if(realtimePropagation_) {
     //   // pass on into IMU processing loop for realtime propagation later.
@@ -1346,10 +1416,12 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
     trajectory_.update(publicationData.trackingState, publicationData.updatedStates, affectedStateIds);
   }
   publishTimer.stop();
+  publicationTiming.stop();
 
   // visualise
   TimerSwitchable visualisationTimer("6 Visualising");
   if(parameters_.output.display_overhead) {
+    auto stage = stages.measure("prepare_overhead_image");
     TimerSwitchable visualisation1Timer("6.1 Visualising overhead");
     // draw debug overhead image
     cv::Mat image(580, 580, CV_8UC3);
@@ -1359,13 +1431,14 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
     visualisation1Timer.stop();
   }
   if(parameters_.output.display_matches) {
+    auto stage = stages.measure("prepare_match_image");
     TimerSwitchable visualisation2Timer("6.2 Prepare visualising matches");
     // draw matches
     // fill in information that requires access to estimator.
     ViVisualizer::VisualizationData::Ptr visualizationDataPtr(
           new ViVisualizer::VisualizationData());
     visualizationDataPtr->observations.resize(multiFrame->numKeypoints());
-    okvis::MapPoint2 landmark;
+    ViSlamBackend::LandmarkEstimate landmark;
     okvis::ObservationVector::iterator it = visualizationDataPtr
         ->observations.begin();
     for (size_t camIndex = 0; camIndex < numCameras; ++camIndex) {
@@ -1384,15 +1457,11 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
         cv::KeyPoint keypoint;
         multiFrame->getCvKeypoint(camIndex, k, keypoint);
         it->keypointAngle = keypoint.angle;
-        if (estimator_.isLandmarkAdded(LandmarkId(it->landmarkId)) &&
+        if (estimator_.getLandmarkEstimate(LandmarkId(it->landmarkId), landmark) &&
             estimator_.isObserved(KeypointIdentifier(it->frameId, camIndex, k))) {
-          estimator_.getLandmark(LandmarkId(it->landmarkId), landmark);
           it->landmark_W = landmark.point;
           it->classification = landmark.classification;
-          if (estimator_.isLandmarkInitialised(LandmarkId(it->landmarkId)))
-            it->isInitialized = true;
-          else
-            it->isInitialized = false;
+          it->isInitialized = landmark.isInitialised;
         } else {
           it->landmark_W = Eigen::Vector4d(0, 0, 0, 0);
           it->landmarkId = 0;
@@ -1420,17 +1489,23 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
 
   // apply marginalisation strategy
   bool expand = true;
+  auto marginalisationTiming = stages.measure("marginalise");
   TimerSwitchable marginaliseTimer("7 Marginalise");
   estimator_.applyStrategy(
         size_t(parameters_.estimator.num_keyframes),
         size_t(parameters_.estimator.num_loop_closure_frames),
-    size_t(parameters_.estimator.num_imu_frames), affectedStates_, expand);
+    size_t(parameters_.estimator.num_imu_frames), affectedStates_, expand, &stages);
   marginaliseTimer.stop();
-  publishTrackingSnapshot();
+  marginalisationTiming.stop();
+  if (independentTracking()) {
+    auto stage = stages.measure("publish_tracking_snapshot");
+    publishTrackingSnapshot();
+  }
   // Lightweight immutable tracking feedback must become visible BEFORE a
   // bounded full-graph publication queue can block this backend. Keep every
   // accepted publication and its existing queue policy; only its handoff moves.
   if (pendingPublication) {
+    auto stage = stages.measure("enqueue_publication");
     TimerSwitchable publicationWait("4.1 Full publication queue wait");
     publicationPending_.fetch_add(1);
     if (blocking_ || parameters_.estimator.memory_bounded) {
@@ -1441,6 +1516,7 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
       LOG(ERROR) << "publication (full update) overrun: dropping";
     }
   }
+  frameTiming.log(*multiFrame, "complete");
 }
 
 bool ThreadedSlam::needsNewLidarKeyframe()
@@ -1485,9 +1561,15 @@ void ThreadedSlam::publishingLoop()
     PublicationData publicationData;
     if(publicationQueue_.PopBlocking(&publicationData)) {
       if(optimisedGraphCallback_) {
+        timing::FrameTimings timings(frameTimingsEnabled_);
+        auto stage = timings.measure("callback");
         TimerSwitchable callbackTimer("4.2 Full publication callback");
         optimisedGraphCallback_(publicationData.state, publicationData.trackingState,
                                 publicationData.updatedStates, publicationData.landmarksPublish);
+        callbackTimer.stop();
+        stage.stop();
+        timings.logPublication(publicationData.state.timestamp.toNSec(),
+                               publicationData.state.id.value());
       }
       publicationPending_.fetch_sub(1);
     } else {
@@ -1685,14 +1767,8 @@ void ThreadedSlam::stopThreading() {
         affectedStates_.clear();
 
         // landmarks:
-        publicationData.landmarksPublish.reset(new MapPointVector());
-        MapPoints landmarks;
-        estimator_.getLandmarks(landmarks);
-        publicationData.landmarksPublish->reserve(landmarks.size());
-        for (const auto &lm : landmarks) {
-          publicationData.landmarksPublish->push_back(
-            MapPoint(lm.first.value(), lm.second.point, lm.second.quality));
-        }
+        publicationData.landmarksPublish = std::make_shared<MapPointVector>();
+        estimator_.getLandmarkPositions(*publicationData.landmarksPublish);
 
         // and publish
         optimisedGraphCallback_(publicationData.state,
@@ -1839,14 +1915,8 @@ void ThreadedSlam::doFinalBa()
     affectedStates_.clear();
 
     // landmarks:
-    publicationData.landmarksPublish.reset(new MapPointVector());
-    MapPoints landmarks;
-    estimator_.getLandmarks(landmarks);
-    publicationData.landmarksPublish->reserve(landmarks.size());
-    for(const auto & lm : landmarks) {
-      publicationData.landmarksPublish->push_back(
-            MapPoint(lm.first.value(), lm.second.point, lm.second.quality));
-    }
+    publicationData.landmarksPublish = std::make_shared<MapPointVector>();
+    estimator_.getLandmarkPositions(*publicationData.landmarksPublish);
 
     // and publish
     optimisedGraphCallback_(publicationData.state, publicationData.trackingState,

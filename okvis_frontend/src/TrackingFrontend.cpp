@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <okvis/TrackingFrontend.hpp>
+#include <okvis/timing/FrameTimings.hpp>
 #include <okvis/DescriptorMatching.hpp>
 
 #include <algorithm>
@@ -495,18 +496,23 @@ bool TrackingFrontend::wantsKeyframe(const State& state, double overlap) const {
 
 TrackingFrontend::Result TrackingFrontend::track(
     const MultiFramePtr& frame, std::shared_ptr<const TrackingSnapshot> feedback,
-    const ImuMeasurementDeque& imu) {
+    const ImuMeasurementDeque& imu, timing::FrameTimings* frameTimings) {
   Result result;
   result.state = emptyState(frame ? frame->timestamp() : Time(0));
   result.tracking.trackingQuality = TrackingQuality::Lost;
   if (!frame) return result;
+  timing::FrameTimings disabledTimings(false);
+  auto& timings = frameTimings ? *frameTimings : disabledTimings;
+  auto predictionTiming = timings.measure("tracking_prediction");
   result.tracking.id = StateId(frame->id());
   result.state.id = StateId(frame->id());
   const bool havePrediction = predict(frame->timestamp(), std::move(feedback), imu, &result.state);
   result.feedbackVersion = feedback_ ? feedback_->version : 0;
+  predictionTiming.stop();
   if (!havePrediction) return result;
   result.state.id = StateId(frame->id());
   if (params_.frontend.use_temporal_tracking) {
+    auto stage = timings.measure("sync_track_bindings");
     std::map<uint64_t, LandmarkId> liveBindings;
     for (size_t im = 0; im < frame->numFrames(); ++im)
       for (size_t k = 0; k < frame->numKeypoints(im); ++k) {
@@ -530,6 +536,7 @@ TrackingFrontend::Result TrackingFrontend::track(
 
   // Widen the search window under high feedback lag or after a lost frame so
   // IMU extrapolation drift beyond 30 px does not lock tracking at zero inliers.
+  auto matchingTiming = timings.measure("track_map_matching");
   const double feedbackLagSec = std::max(0.0, (frame->timestamp() - feedback_->state.timestamp).toSec());
   double searchRadius = kSearchRadiusPixels;
   if (feedbackLagSec > kFeedbackLagWidenThresholdSec) {
@@ -548,6 +555,7 @@ TrackingFrontend::Result TrackingFrontend::track(
         params_.frontend, trackLandmarks_, searchRadius);
   }
   result.matches = observations.size();
+  matchingTiming.stop();
   if (observations.size() < kMinimumInliers) {
     lastTrackValid_ = false;
     return result;
@@ -661,18 +669,25 @@ TrackingFrontend::Result TrackingFrontend::track(
   SolveOutcome best;
 
   if (!recoveryTriggered) {
+    auto stage = timings.measure("pose_refinement");
     best = solvePose(result.state.T_WS, nullptr, 4, 0.005);
   }
   if (recoveryTriggered || !acceptedOutcome(best, false)) {
+    auto recoveryTiming = timings.measure("ransac_recovery");
     kinematics::Transformation ransacPose;
     std::vector<bool> ransacInliers;
-    if (ransacPoseRecovery(*frame, *feedback_, observations, &ransacPose, &ransacInliers)) {
+    const bool recoveredPose = ransacPoseRecovery(*frame, *feedback_, observations, &ransacPose,
+                                                 &ransacInliers);
+    recoveryTiming.stop();
+    if (recoveredPose) {
+      auto stage = timings.measure("recovery_pose_refinement");
       SolveOutcome recovered = solvePose(ransacPose, &ransacInliers, 6, 0.008);
       if (recovered.usable && recovered.inlierCount > best.inlierCount) {
         best = std::move(recovered);
         usedRansacRecovery = true;
       }
     } else if (recoveryTriggered) {
+      auto stage = timings.measure("fallback_pose_refinement");
       best = solvePose(result.state.T_WS, nullptr, 6, 0.006);
     }
   }
@@ -685,6 +700,7 @@ TrackingFrontend::Result TrackingFrontend::track(
 
   const auto& inliers = best.inliers;
   const auto& occupiedCells = best.occupiedCells;
+  auto resultTiming = timings.measure("update_inliers_and_keyframe_decision");
 
   // Velocity and biases remain the IMU-propagated feedback values. This solve
   // contains no historical poses, inertial factors or mutable map variables.

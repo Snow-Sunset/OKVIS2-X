@@ -17,6 +17,9 @@
  * @author Andreas Forster
  */
 
+#include <algorithm>
+#include <iterator>
+
 #include <glog/logging.h>
 
 #include <okvis/kinematics/operators.hpp>
@@ -32,6 +35,24 @@
 namespace okvis {
 /// \brief ceres Namespace for ceres-related functionality implemented in okvis.
 namespace ceres {
+
+namespace {
+
+ImuSensorReadings interpolateImu(const ImuMeasurement& left, const ImuMeasurement& right,
+                                  const Time& timestamp) {
+  if (timestamp == left.timeStamp) return left.measurement;
+  if (timestamp == right.timeStamp) return right.measurement;
+  const double fraction = (timestamp - left.timeStamp).toSec()
+                        / (right.timeStamp - left.timeStamp).toSec();
+  ImuSensorReadings reading;
+  reading.gyroscopes = (1.0 - fraction) * left.measurement.gyroscopes
+                       + fraction * right.measurement.gyroscopes;
+  reading.accelerometers = (1.0 - fraction) * left.measurement.accelerometers
+                            + fraction * right.measurement.accelerometers;
+  return reading;
+}
+
+}  // namespace
 
 std::atomic_bool ImuError::redoPropagationAlways(false);
 
@@ -93,43 +114,22 @@ int ImuError::append(const okvis::kinematics::Transformation& /*T_WS*/,
   // increments, cross matrix accumulation, sub-Jacobians,
   // the Jacobian of the increment (w/o biases): all left, not reset!
 
-  bool hasStarted = false;
   int i = 0;
-  for (okvis::ImuMeasurementDeque::const_iterator it = imuMeasurements.begin();
-      it != imuMeasurements.end(); ++it) {
+  for (auto it = imuMeasurements.cbegin(); it != imuMeasurements.cend(); ++it) {
+    const auto next = std::next(it);
+    if (next == imuMeasurements.cend()) break;
+    const Time nexttime = std::min(next->timeStamp, end);
+    const double dt = (nexttime - time).toSec();
+    if (dt <= 0.0) continue;
 
-    Eigen::Vector3d omega_S_0 = it->measurement.gyroscopes;
-    Eigen::Vector3d acc_S_0 = it->measurement.accelerometers;
-    Eigen::Vector3d omega_S_1 = (it + 1)->measurement.gyroscopes;
-    Eigen::Vector3d acc_S_1 = (it + 1)->measurement.accelerometers;
-
-    // time delta
-    okvis::Time nexttime;
-    if ((it + 1) == imuMeasurements_.end()) {
-      nexttime = t1_;
-    } else
-      nexttime = (it + 1)->timeStamp;
-    double dt = (nexttime - time).toSec();
-
-    if (end < nexttime) {
-      double interval = (nexttime - it->timeStamp).toSec();
-      nexttime = t1_;
-      dt = (nexttime - time).toSec();
-      const double r = dt / interval;
-      omega_S_1 = ((1.0 - r) * omega_S_0 + r * omega_S_1).eval();
-      acc_S_1 = ((1.0 - r) * acc_S_0 + r * acc_S_1).eval();
-    }
-
-    if (dt <= 0.0) {
-      continue;
-    }
-
-    if (!hasStarted) {
-      hasStarted = true;
-      const double r = dt / (nexttime - it->timeStamp).toSec();
-      omega_S_0 = (r * omega_S_0 + (1.0 - r) * omega_S_1).eval();
-      acc_S_0 = (r * acc_S_0 + (1.0 - r) * acc_S_1).eval();
-    }
+    // Interpolate both bounds against the original sample interval. Both
+    // bounds can lie between the same pair when images arrive faster than IMU.
+    const auto startSample = interpolateImu(*it, *next, time);
+    const auto endSample = interpolateImu(*it, *next, nexttime);
+    const auto& omega_S_0 = startSample.gyroscopes;
+    const auto& acc_S_0 = startSample.accelerometers;
+    const auto& omega_S_1 = endSample.gyroscopes;
+    const auto& acc_S_1 = endSample.accelerometers;
 
     // ensure integrity
     double gyr_sat_mult = 1.0;
@@ -296,43 +296,22 @@ int ImuError::redoPreintegration(const okvis::kinematics::Transformation& /*T_WS
     dPdsigma_.at(j).setZero();
   }
 
-  bool hasStarted = false;
   int i = 0;
-  for (okvis::ImuMeasurementDeque::const_iterator it = imuMeasurements_.begin();
-      it != imuMeasurements_.end(); ++it) {
+  for (auto it = imuMeasurements_.cbegin(); it != imuMeasurements_.cend(); ++it) {
+    const auto next = std::next(it);
+    if (next == imuMeasurements_.cend()) break;
+    const Time nexttime = std::min(next->timeStamp, end);
+    const double dt = (nexttime - time).toSec();
+    if (dt <= 0.0) continue;
 
-    Eigen::Vector3d omega_S_0 = it->measurement.gyroscopes;
-    Eigen::Vector3d acc_S_0 = it->measurement.accelerometers;
-    Eigen::Vector3d omega_S_1 = (it + 1)->measurement.gyroscopes;
-    Eigen::Vector3d acc_S_1 = (it + 1)->measurement.accelerometers;
-
-    // time delta
-    okvis::Time nexttime;
-    if ((it + 1) == imuMeasurements_.end()) {
-      nexttime = t1_;
-    } else
-      nexttime = (it + 1)->timeStamp;
-    double dt = (nexttime - time).toSec();
-
-    if (end < nexttime) {
-      double interval = (nexttime - it->timeStamp).toSec();
-      nexttime = t1_;
-      dt = (nexttime - time).toSec();
-      const double r = dt / interval;
-      omega_S_1 = ((1.0 - r) * omega_S_0 + r * omega_S_1).eval();
-      acc_S_1 = ((1.0 - r) * acc_S_0 + r * acc_S_1).eval();
-    }
-
-    if (dt <= 0.0) {
-      continue;
-    }
-
-    if (!hasStarted) {
-      hasStarted = true;
-      const double r = dt / (nexttime - it->timeStamp).toSec();
-      omega_S_0 = (r * omega_S_0 + (1.0 - r) * omega_S_1).eval();
-      acc_S_0 = (r * acc_S_0 + (1.0 - r) * acc_S_1).eval();
-    }
+    // Interpolate both bounds against the original sample interval. Both
+    // bounds can lie between the same pair when images arrive faster than IMU.
+    const auto startSample = interpolateImu(*it, *next, time);
+    const auto endSample = interpolateImu(*it, *next, nexttime);
+    const auto& omega_S_0 = startSample.gyroscopes;
+    const auto& acc_S_0 = startSample.accelerometers;
+    const auto& omega_S_1 = endSample.gyroscopes;
+    const auto& acc_S_1 = endSample.accelerometers;
 
     // ensure integrity
     double gyr_sat_mult = 1.0;
@@ -576,45 +555,23 @@ int ImuError::propagation(const okvis::ImuMeasurementDeque & imuMeasurements,
   Eigen::Matrix<double,15,15> P_delta = Eigen::Matrix<double,15,15>::Zero();
 
   double Delta_t = 0;
-  bool hasStarted = false;
   int i = 0;
-  for (okvis::ImuMeasurementDeque::const_iterator it = imuMeasurements.begin();
-        it != imuMeasurements.end(); ++it) {
-
-    Eigen::Vector3d omega_S_0 = it->measurement.gyroscopes;
-    Eigen::Vector3d acc_S_0 = it->measurement.accelerometers;
-    Eigen::Vector3d omega_S_1 = (it + 1)->measurement.gyroscopes;
-    Eigen::Vector3d acc_S_1 = (it + 1)->measurement.accelerometers;
-
-    // time delta
-    okvis::Time nexttime;
-    if ((it + 1) == imuMeasurements.end()) {
-      nexttime = t_end;
-    } else
-      nexttime = (it + 1)->timeStamp;
-    double dt = (nexttime - time).toSec();
-
-
-    if (end < nexttime) {
-      double interval = (nexttime - it->timeStamp).toSec();
-      nexttime = t_end;
-      dt = (nexttime - time).toSec();
-      const double r = dt / interval;
-      omega_S_1 = ((1.0 - r) * omega_S_0 + r * omega_S_1).eval();
-      acc_S_1 = ((1.0 - r) * acc_S_0 + r * acc_S_1).eval();
-    }
-
-    if (dt <= 0.0) {
-      continue;
-    }
+  for (auto it = imuMeasurements.cbegin(); it != imuMeasurements.cend(); ++it) {
+    const auto next = std::next(it);
+    if (next == imuMeasurements.cend()) break;
+    const Time nexttime = std::min(next->timeStamp, end);
+    const double dt = (nexttime - time).toSec();
+    if (dt <= 0.0) continue;
     Delta_t += dt;
 
-    if (!hasStarted) {
-      hasStarted = true;
-      const double r = dt / (nexttime - it->timeStamp).toSec();
-      omega_S_0 = (r * omega_S_0 + (1.0 - r) * omega_S_1).eval();
-      acc_S_0 = (r * acc_S_0 + (1.0 - r) * acc_S_1).eval();
-    }
+    // Interpolate both bounds against the original sample interval. Both
+    // bounds can lie between the same pair when images arrive faster than IMU.
+    const auto startSample = interpolateImu(*it, *next, time);
+    const auto endSample = interpolateImu(*it, *next, nexttime);
+    const auto& omega_S_0 = startSample.gyroscopes;
+    const auto& acc_S_0 = startSample.accelerometers;
+    const auto& omega_S_1 = endSample.gyroscopes;
+    const auto& acc_S_1 = endSample.accelerometers;
 
     // ensure integrity
     double sigma_g_c = imuParams.sigma_g_c;

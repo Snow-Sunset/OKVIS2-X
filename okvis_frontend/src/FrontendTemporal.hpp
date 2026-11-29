@@ -2,29 +2,36 @@
 // Template implementation included by Frontend.cpp inside namespace okvis.
 template<class CAMERA_GEOMETRY>
 int Frontend::matchTemporalTracks(Estimator& estimator, const ViParameters& params,
-                                  uint64_t currentFrameId, bool& rotationOnly) {
+                                  uint64_t currentFrameId, bool& rotationOnly,
+                                  timing::FrameTimings& timings) {
   rotationOnly = true;
   int count = 0;
   const StateId currentId(currentFrameId);
   const auto current = estimator.multiFrame(currentId);
+  auto rankingTiming = timings.measure("motion_stereo_rank_frames");
   std::set<StateId> candidates(estimator.keyFrames().begin(), estimator.keyFrames().end());
   const StateId previousId = estimator.stateIdByAge(1);
   candidates.insert(previousId);
   candidates.erase(currentId);
-  std::vector<std::pair<double, StateId>> ranked;
+  std::vector<std::pair<double, StateId>> ranked{{2.0, previousId}};
+  std::vector<MultiFramePtr> olderFrames;
   for (const auto& id : candidates) {
-    const double score = id == previousId ? 2.0 : estimator.overlapFraction(
-        estimator.multiFrame(previousId), estimator.multiFrame(id));
-    ranked.emplace_back(score, id);
+    if (id != previousId) olderFrames.push_back(estimator.multiFrame(id));
+  }
+  const auto scores = estimator.overlapFractions(estimator.multiFrame(previousId), olderFrames);
+  for (size_t i = 0; i < scores.size(); ++i) {
+    ranked.emplace_back(scores[i], StateId(olderFrames[i]->id()));
   }
   std::sort(ranked.rbegin(), ranked.rend());
+  rankingTiming.stop();
 
   // Track IDs are shared between cameras (VINS stereo tracking: cam1 inherits cam0 IDs).
   // Index every observation of a track so a landmark created in one camera is reused,
   // instead of duplicated, by the same physical point in the other camera.
-  using TrackIndex = std::map<uint64_t, std::vector<std::pair<size_t, size_t>>>;
+  using TrackIndex = std::unordered_map<uint64_t, std::vector<std::pair<size_t, size_t>>>;
   const auto indexTracks = [](const MultiFrame& frame) {
     TrackIndex index;
+    index.reserve(frame.numKeypoints());
     for (size_t im = 0; im < frame.numFrames(); ++im)
       for (size_t k = 0; k < frame.numKeypoints(im); ++k) {
         const auto track = frame.featureTrack(im, k);
@@ -39,20 +46,64 @@ int Frontend::matchTemporalTracks(Estimator& estimator, const ViParameters& para
       if (const uint64_t landmark = frame.landmarkId(entry.first, entry.second)) return landmark;
     return uint64_t(0);
   };
+  auto indexStart = timings.now();
   const TrackIndex currentTracks = indexTracks(*current);
+  auto indexTime = timings.now() - indexStart;
+  timing::FrameTimings::Clock::duration pairingTime{}, ransacTime{}, updateTime{};
+  struct CameraVerification {
+    double f0;
+    double f1;
+    std::vector<TemporalPair> pairs;
+    std::vector<bool> inliers;
+  };
+  std::vector<CameraVerification> verification(current->numFrames());
+  std::vector<size_t> camerasToVerify;
+  camerasToVerify.reserve(current->numFrames());
 
   for (const auto& candidate : ranked) {
     const auto older = estimator.multiFrame(candidate.second);
+    indexStart = timings.now();
     const TrackIndex olderTracks = indexTracks(*older);
+    indexTime += timings.now() - indexStart;
+    const auto pairingStart = timings.now();
+    camerasToVerify.clear();
     for (size_t im = 0; im < current->numFrames(); ++im) {
+      auto& data = verification[im];
+      data.pairs = temporalTrackPairs(*older, *current, im, params.frontend.track_min_length);
+      const bool haveUnmatchedTrack = data.pairs.size() >= 8
+          && std::any_of(data.pairs.begin(), data.pairs.end(), [&](const TemporalPair& pair) {
+               return current->landmarkId(im, pair.current) == 0;
+             });
+      if (!haveUnmatchedTrack) continue;
       const auto camera0 = older->geometryAs<CAMERA_GEOMETRY>(im);
       const auto camera1 = current->geometryAs<CAMERA_GEOMETRY>(im);
-      const double f0 = .5 * (camera0->focalLengthU() + camera0->focalLengthV());
-      const double f1 = .5 * (camera1->focalLengthU() + camera1->focalLengthV());
-      const auto pairs = temporalTrackPairs(*older, *current, im, params.frontend.track_min_length);
-      bool pairRotationOnly = true;
-      const auto inliers = temporalRansac(*older, *current, im, pairs,
-                                         2.5 / std::min(f0, f1), &pairRotationOnly);
+      data.f0 = .5 * (camera0->focalLengthU() + camera0->focalLengthV());
+      data.f1 = .5 * (camera1->focalLengthU() + camera1->focalLengthV());
+      camerasToVerify.push_back(im);
+    }
+    pairingTime += timings.now() - pairingStart;
+    if (camerasToVerify.empty()) continue;
+
+    const auto ransacStart = timings.now();
+    const size_t numWorkers = std::min(camerasToVerify.size(),
+        size_t(std::max(1, params.frontend.num_matching_threads)));
+    // RANSAC reads immutable track rays. Its results are applied to the graph in camera order.
+    matchingWorkerPool().runParallel(numWorkers, [&](size_t worker) {
+      for (size_t i = worker; i < camerasToVerify.size(); i += numWorkers) {
+        const size_t im = camerasToVerify[i];
+        auto& data = verification[im];
+        bool pairRotationOnly = true;
+        data.inliers = temporalRansac(*older, *current, im, data.pairs,
+                                     2.5 / std::min(data.f0, data.f1), &pairRotationOnly);
+      }
+    });
+    ransacTime += timings.now() - ransacStart;
+
+    const auto updateStart = timings.now();
+    for (const size_t im : camerasToVerify) {
+      const auto& [f0, f1, pairs, inliers] = verification[im];
+      const auto camera0 = older->geometryAs<CAMERA_GEOMETRY>(im);
+      const auto camera1 = current->geometryAs<CAMERA_GEOMETRY>(im);
       const auto T_WC0 = estimator.pose(candidate.second) * estimator.extrinsics(candidate.second, im);
       const auto T_WC1 = estimator.pose(currentId) * estimator.extrinsics(currentId, im);
       for (size_t i = 0; i < pairs.size(); ++i) {
@@ -121,6 +172,11 @@ int Frontend::matchTemporalTracks(Estimator& estimator, const ViParameters& para
         ++count;
       }
     }
+    updateTime += timings.now() - updateStart;
   }
+  timings.record("motion_stereo_index_tracks", timing::FrameTimings::milliseconds(indexTime));
+  timings.record("motion_stereo_pair_tracks", timing::FrameTimings::milliseconds(pairingTime));
+  timings.record("motion_stereo_ransac", timing::FrameTimings::milliseconds(ransacTime));
+  timings.record("motion_stereo_triangulate_and_update", timing::FrameTimings::milliseconds(updateTime));
   return count;
 }

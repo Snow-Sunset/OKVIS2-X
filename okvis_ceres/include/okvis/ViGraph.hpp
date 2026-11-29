@@ -309,9 +309,10 @@ class ViGraph
   bool addObservation(const MultiFrame& multiFrame, LandmarkId landmarkId,
                       KeypointIdentifier keypointId, bool useCauchy = true) {
     OKVIS_ASSERT_TRUE_DBG(Exception, landmarks_.count(landmarkId), "landmark not added")
+    auto& landmark = landmarks_.at(landmarkId);
 
     // avoid double observations
-    OKVIS_ASSERT_TRUE_DBG(Exception, landmarks_.at(landmarkId).observations.count(keypointId) == 0,
+    OKVIS_ASSERT_TRUE_DBG(Exception, landmark.observations.count(keypointId) == 0,
                           "observation already exists")
     OKVIS_ASSERT_TRUE_DBG(Exception, observations_.count(keypointId) == 0,
                           "observation already exists")
@@ -329,22 +330,22 @@ class ViGraph
 
     // create error term
     Observation observation;
-    observation.errorTerm.reset(new ceres::ReprojectionError<GEOMETRY_TYPE>(
-                    multiFrame.template geometryAs<GEOMETRY_TYPE>(keypointId.cameraIndex),
-                    keypointId.cameraIndex, measurement, information));
+    observation.errorTerm = std::make_shared<ceres::ReprojectionError<GEOMETRY_TYPE>>(
+        multiFrame.template geometryAs<GEOMETRY_TYPE>(keypointId.cameraIndex),
+        keypointId.cameraIndex, measurement, information);
 
     State& state = states_.at(StateId(keypointId.frameId));
     observation.residualBlockId = problem_->AddResidualBlock(
         observation.errorTerm.get(),
         useCauchy&&cauchyLossFunctionPtr_ ? cauchyLossFunctionPtr_.get() : nullptr,
-        state.pose->parameters(), landmarks_.at(landmarkId).hPoint->parameters(),
+        state.pose->parameters(), landmark.hPoint->parameters(),
         state.extrinsics.at(keypointId.cameraIndex)->parameters());
     observation.landmarkId = landmarkId;
 
     // remember everywhere
-    observations_[keypointId] = observation;
-    landmarks_.at(landmarkId).observations[keypointId] = observation;
-    state.observations[keypointId] = observation;
+    observations_.insert_or_assign(keypointId, observation);
+    landmark.observations.insert_or_assign(keypointId, observation);
+    state.observations.insert_or_assign(keypointId, std::move(observation));
 
     // covisibilities invalid
     covisibilitiesComputed_ = false;

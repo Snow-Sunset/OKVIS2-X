@@ -99,6 +99,9 @@ target_compile_options(${LIB_NAME}
 if(OPENMP_FOUND)
   target_compile_definitions(${LIB_NAME} PRIVATE USE_OPENMP)
 endif()
+if(NOT USE_SYSTEM_CERES)
+  target_compile_definitions(${LIB_NAME} PRIVATE OKVIS_CERES_SKIP_FIXED_RESIDUAL_EVALUATION)
+endif()
 add_library(okvis::Ceres ALIAS ${LIB_NAME})
 
 install(TARGETS ${LIB_NAME} EXPORT okvisTargets

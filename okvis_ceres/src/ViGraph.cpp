@@ -445,12 +445,12 @@ StateId ViGraph::addStatesPropagate(const Time &timestamp,
   ImuLink imuLink;
   if(imuParametersVec_.at(0).use) {
     OKVIS_ASSERT_TRUE_DBG(Exception,
-                          lastState.timestamp > imuMeasurements.front().timeStamp,
-                          "Cannot propagate IMU: " << lastState.timestamp << ">"
+                          lastState.timestamp >= imuMeasurements.front().timeStamp,
+                          "Cannot propagate IMU: " << lastState.timestamp << " >= "
                                                    << imuMeasurements.front().timeStamp)
     OKVIS_ASSERT_TRUE_DBG(Exception,
-                          timestamp < imuMeasurements.back().timeStamp,
-                          "Cannot propagate IMU: " << timestamp << "<"
+                          timestamp <= imuMeasurements.back().timeStamp,
+                          "Cannot propagate IMU: " << timestamp << " <= "
                                                    << imuMeasurements.back().timeStamp)
     imuLink.errorTerm.reset(new ceres::ImuError(imuMeasurements, imuParametersVec_.at(0),
                                                 lastState.timestamp, timestamp));

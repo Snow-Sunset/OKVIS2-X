@@ -22,6 +22,8 @@
 #include <memory>
 
 namespace okvis{
+    namespace timing { class FrameTimings; }
+
     class LidarMotionUndistortion{
     public:
         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -92,7 +94,8 @@ namespace okvis{
         size_t filterPlaneCandidates(PlaneMapPtr map, const kinematics::Transformation& T_WM,
             double sensorSigma, size_t initialCandidates, size_t maxCandidates,
             size_t minMatches, double voxelResolution,
-            PlaneFilterStatistics* statistics = nullptr);
+            PlaneFilterStatistics* statistics = nullptr,
+            timing::FrameTimings* frameTimings = nullptr);
 
   size_t filterObserved(const SupereightMapType* map, const okvis::kinematics::Transformation& T_WM);
 

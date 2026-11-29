@@ -16,6 +16,8 @@
 
 namespace okvis {
 
+namespace timing { class FrameTimings; }
+
 /// A copied, world-frame landmark. No backend parameter blocks are shared.
 struct TrackingMapPoint {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -70,7 +72,7 @@ class TrackingFrontend {
 
   Result track(const MultiFramePtr& frame,
                std::shared_ptr<const TrackingSnapshot> feedback,
-               const ImuMeasurementDeque& imu);
+               const ImuMeasurementDeque& imu, timing::FrameTimings* timings = nullptr);
 
   /// Call only after a proposed keyframe has actually entered the backend queue.
   void markKeyframeAccepted(const State& state);

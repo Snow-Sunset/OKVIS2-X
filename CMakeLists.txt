@@ -70,6 +70,10 @@ if(USE_NN AND USE_GPU)
   endif()
 endif()
 
+if(USE_HFNET)
+  enable_language(CUDA)
+endif()
+
 if(USE_NN)
   find_package(Torch REQUIRED)
 

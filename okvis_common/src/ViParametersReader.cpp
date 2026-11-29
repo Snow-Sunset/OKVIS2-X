@@ -57,6 +57,16 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                     "Could not open config file: " << filename)
   LOG(INFO) << "Opened configuration file: " << filename;
 
+  viParameters_.enable_cuda.reset();
+  const auto cudaNode = file["enable_cuda"];
+  if (!cudaNode.empty()) {
+    OKVIS_ASSERT_TRUE(Exception, !cudaNode.isInt() || int(cudaNode) == 0 || int(cudaNode) == 1,
+                      "enable_cuda must be a boolean")
+    bool enabled = false;
+    parseEntry(file.root(), "enable_cuda", enabled);
+    viParameters_.enable_cuda = enabled;
+  }
+
   // camera calibration
   std::vector<CameraCalibration,Eigen::aligned_allocator<CameraCalibration>> calibrations;
   if(!getCameraCalibration(calibrations, file)) {

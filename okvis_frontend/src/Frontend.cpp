@@ -20,6 +20,7 @@
 #include "okvis/assert_macros.hpp"
 #include "PlaceRecognitionDb.hpp"
 #include <opencv2/imgcodecs.hpp>
+#include <array>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -30,6 +31,7 @@
 #include <sched.h>
 #include <sys/resource.h>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include <brisk/brisk.h>
@@ -64,6 +66,9 @@
 #pragma GCC diagnostic pop
 
 #include <okvis/Frontend.hpp>
+#include <okvis/timing/FrameTimings.hpp>
+
+#include <unordered_map>
 
 // okvis ceres
 #include <okvis/ceres/PoseParameterBlock.hpp>
@@ -145,13 +150,16 @@ Frontend::~Frontend() {
   endCnnThreads();
 }
 
-void Frontend::configureTemporalTracking(const FrontendParameters& parameters) {
+void Frontend::configureTemporalTracking(const FrontendParameters& parameters,
+                                         std::optional<bool> enableCuda) {
   OKVIS_ASSERT_TRUE(Exception, parameters.track_min_length >= 2
       && std::isfinite(parameters.track_min_distance) && parameters.track_min_distance > 0
       && std::isfinite(parameters.track_max_fb_error) && parameters.track_max_fb_error > 0
       && std::isfinite(parameters.track_max_gap) && parameters.track_max_gap > 0,
       "Invalid temporal tracking parameters")
   temporalParameters_ = parameters;
+  frameTimingsEnabled_ = enableCuda.value_or(timing::FrameTimings::loggingEnabled());
+  pendingTrackPointFeedback_.assign(numCameras_, nullptr);
   temporalTrackers_.clear();
   for (size_t i = 0; i < numCameras_; ++i)
     temporalTrackers_.emplace_back(new TemporalFeatureTracker(parameters, i));
@@ -164,6 +172,7 @@ void Frontend::configureTemporalTracking(const FrontendParameters& parameters) {
     cfg.inputHeight = parameters.hfnet_input_height;
     cfg.keypointThreshold = float(parameters.hfnet_keypoint_threshold);
     cfg.nmsRadius = parameters.hfnet_nms_radius;
+    cfg.cudaPostprocessing = enableCuda;
     hfNetExtractor_ = std::make_shared<HfNetExtractor>(cfg);
     if (!HfNetExtractor::isCompiledWithTensorRT()) {
       LOG(ERROR) << "use_hfnet=true requested, but OKVIS2-X was built without -DUSE_HFNET=ON (TensorRT).";
@@ -266,8 +275,8 @@ class FrontendWorkerPool {
           {
             std::lock_guard<std::mutex> dlock(doneMutex);
             --remaining;
+            doneCv.notify_one();
           }
-          doneCv.notify_one();
         });
       }
     }
@@ -336,17 +345,18 @@ bool Frontend::stereoTracking(const MultiFrame& frame) const {
   return !temporalTrackers_.empty() && stereoTrackingEnabled(temporalParameters_, frame);
 }
 
-void Frontend::submitTrackPoints(const std::map<uint64_t, Eigen::Vector3d>& points) {
-  if (points.empty()) return;
-  for (size_t im = 0; im < temporalTrackers_.size(); ++im) {
-    std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[im]);
-    temporalTrackers_[im]->setTrackPoints(points);
+void Frontend::applyTrackPointFeedback(size_t cameraIndex) {
+  std::shared_ptr<const TrackPoints> points;
+  {
+    std::lock_guard<std::mutex> lock(trackPointFeedbackMutex_);
+    points.swap(pendingTrackPointFeedback_[cameraIndex]);
   }
+  if (points) temporalTrackers_[cameraIndex]->setTrackPoints(*points);
 }
 
 void Frontend::updateTrackPoints(const MultiFrame& frame) {
   if (!temporalParameters_.use_temporal_tracking) return;
-  std::map<uint64_t, Eigen::Vector3d> points;
+  TrackPoints points;
   for (size_t im = 0; im < frame.numFrames(); ++im)
     for (size_t k = 0; k < frame.numKeypoints(im); ++k) {
       const auto track = frame.featureTrack(im, k);
@@ -357,7 +367,12 @@ void Frontend::updateTrackPoints(const MultiFrame& frame) {
           || !hp_W.allFinite() || std::abs(hp_W[3]) < 1.e-12) continue;
       points[track.id] = hp_W.head<3>() / hp_W[3];
     }
-  submitTrackPoints(points);
+  if (points.empty()) return;
+  for (size_t im = 0; im < temporalTrackers_.size(); ++im) {
+    std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[im]);
+    applyTrackPointFeedback(im);
+    temporalTrackers_[im]->setTrackPoints(points);
+  }
 }
 
 void Frontend::prepareExtractor(size_t i, const std::shared_ptr<okvis::MultiFrame>& frameOut,
@@ -398,30 +413,66 @@ void Frontend::prepareExtractor(size_t i, const std::shared_ptr<okvis::MultiFram
 bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::MultiFrame> frameOut,
                                  const okvis::kinematics::Transformation& T_WC,
                                  const std::vector<cv::KeyPoint>* keypoints) {
+  OKVIS_ASSERT_TRUE(Exception, keypoints == nullptr, "external keypoints currently not supported")
+  return detectAndDescribeImpl(cameraIndex, frameOut, T_WC, nullptr);
+}
+
+Frontend::HfNetImageFeatures Frontend::extractHfNetImage(const cv::Mat& image) const {
+  OKVIS_ASSERT_TRUE(Exception, hfNetExtractor_ && hfNetExtractor_->hasLocalEngine(),
+                    "use_hfnet=true but HFNet local TensorRT engine is not loaded. "
+                    "Build with -DUSE_HFNET=ON and set frontend_parameters.hfnet_local_engine.")
+  HfNetImageFeatures features;
+  hfNetExtractor_->extractLocal(image, int(briskDetectionMaximumKeypoints_),
+      float(temporalParameters_.track_min_distance), features.keypoints, features.descriptors);
+  return features;
+}
+
+std::vector<Frontend::HfNetImageFeatures> Frontend::extractHfNetFeatures(
+    const MultiFrame& frame) const {
+  std::vector<HfNetImageFeatures> features(frame.numFrames());
+  for (size_t im = 0; im < features.size(); ++im) {
+    if (!frame.image(im).empty()) features[im] = extractHfNetImage(frame.image(im));
+  }
+  return features;
+}
+
+bool Frontend::associateHfNetFeatures(size_t cameraIndex, const MultiFramePtr& frame,
+                                     const kinematics::Transformation& T_WC,
+                                     const std::vector<HfNetImageFeatures>& features) {
+  OKVIS_ASSERT_TRUE_DBG(Exception, features.size() == frame->numFrames(),
+                        "Missing precomputed HFNet camera features")
+  return detectAndDescribeImpl(cameraIndex, frame, T_WC, &features);
+}
+
+bool Frontend::detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& frameOut,
+                                     const kinematics::Transformation& T_WC,
+                                     const std::vector<HfNetImageFeatures>* features) {
   OKVIS_ASSERT_TRUE_DBG(Exception, cameraIndex < numCameras_,
                         "Camera index exceeds number of cameras.")
-  // check there are no keypoints here
-  OKVIS_ASSERT_TRUE(Exception, keypoints == nullptr, "external keypoints currently not supported")
 
   // VINS stereo: cam1 has no own detection/temporal tracks; cam0's call fills it.
   const bool stereo = stereoTracking(*frameOut);
   if (stereo && cameraIndex == 1) return true;
 
+  timing::FrameTimings featureTimings(frameTimingsEnabled_);
+  const auto startedAt = featureTimings.now();
+  auto detectorLockTiming = featureTimings.measure("wait_detector_lock");
   std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[cameraIndex]);
+  detectorLockTiming.stop();
+  {
+    auto stage = featureTimings.measure("apply_map_track_points");
+    applyTrackPointFeedback(cameraIndex);
+  }
 
   if (temporalParameters_.use_hfnet) {
-    OKVIS_ASSERT_TRUE(Exception, hfNetExtractor_ && hfNetExtractor_->hasLocalEngine(),
-                      "use_hfnet=true but HFNet local TensorRT engine is not loaded. "
-                      "Build with -DUSE_HFNET=ON and set frontend_parameters.hfnet_local_engine.")
     const auto tStart = std::chrono::steady_clock::now();
     const bool useTemporal = temporalParameters_.use_temporal_tracking && !temporalTrackers_.empty();
     const bool runStereoWithCam0 = useTemporal && stereo && cameraIndex == 0;
     const auto& image = frameOut->image(cameraIndex);
 
-    std::vector<cv::KeyPoint> keys0;
-    cv::Mat descs0;
-    hfNetExtractor_->extractLocal(image, int(briskDetectionMaximumKeypoints_),
-                                  float(temporalParameters_.track_min_distance), keys0, descs0);
+    HfNetImageFeatures extracted0;
+    const auto& [keys0, descs0] = features ? (*features)[cameraIndex]
+                                         : (extracted0 = extractHfNetImage(image));
     const auto tExtract0 = std::chrono::steady_clock::now();
     frameOut->resetKeypoints(cameraIndex, keys0);
     frameOut->resetDescriptors(cameraIndex, descs0);
@@ -460,13 +511,13 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
     size_t stereoMatchedCount = 0;
     auto tExtract1 = tTrack0;
     auto tStereoMatch = tTrack0;
+    auto tFinishStereo = tTrack0;
     if (runStereoWithCam0) {
       std::lock_guard<std::mutex> rightLock(*featureDetectorMutexes_[1]);
       temporalTrackers_[1]->reset();
-      std::vector<cv::KeyPoint> keys1;
-      cv::Mat descs1;
-      hfNetExtractor_->extractLocal(frameOut->image(1), int(briskDetectionMaximumKeypoints_),
-                                    float(temporalParameters_.track_min_distance), keys1, descs1);
+      HfNetImageFeatures extracted1;
+      const auto& [keys1, descs1] = features ? (*features)[1]
+                                           : (extracted1 = extractHfNetImage(frameOut->image(1)));
       tExtract1 = std::chrono::steady_clock::now();
       keys1Count = keys1.size();
       frameOut->resetKeypoints(1, keys1);
@@ -484,6 +535,7 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
         }
       }
       frameOut->computeBackProjections(1);
+      tFinishStereo = featureTimings.now();
     }
     if (cameraIndex == 0) {
       const auto ms = [](auto a, auto b) {
@@ -503,10 +555,24 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
     frameOut->setNetwork(cameraIndex, networks_[cameraIndex]);
     if (runStereoWithCam0) frameOut->setNetwork(1, networks_[1]);
 #endif
+    if (featureTimings.enabled()) {
+      using Timings = timing::FrameTimings;
+      featureTimings.record("extract_primary", Timings::milliseconds(tExtract0 - tStart));
+      featureTimings.record("primary_backproject_and_track", Timings::milliseconds(tTrack0 - tExtract0));
+      if (runStereoWithCam0) {
+        featureTimings.record("extract_stereo", Timings::milliseconds(tExtract1 - tTrack0));
+        featureTimings.record("match_stereo", Timings::milliseconds(tStereoMatch - tExtract1));
+        featureTimings.record("finish_stereo", Timings::milliseconds(tFinishStereo - tStereoMatch));
+      }
+      featureTimings.logHfNetFeatures(frameOut->timestamp().toNSec(), cameraIndex,
+                                      bool(features), startedAt);
+    }
     return true;
   }
 
+  auto setupTiming = featureTimings.measure("prepare_extractor");
   prepareExtractor(cameraIndex, frameOut, T_WC);
+  setupTiming.stop();
 
   // Preserve long image tracks first, then replenish outside their circular masks.
   const bool useTemporal = temporalParameters_.use_temporal_tracking && !temporalTrackers_.empty();
@@ -515,6 +581,7 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
   std::vector<cv::KeyPoint> candidateKeys;
   std::vector<cv::Mat> leftPyramid;
   if (useTemporal) {
+    auto trackTiming = featureTimings.measure("temporal_optical_flow");
     const auto& image = frameOut->image(cameraIndex);
     // VINS predictPtsInNextFrame(): project the latest 3D estimate of each live track
     // with the predicted (IMU-propagated) camera pose as the LK initial flow.
@@ -535,6 +602,8 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
       };
     }
     auto tracked = temporalTrackers_[cameraIndex]->propose(image, frameOut->timestamp(), predictor);
+    trackTiming.stop();
+    auto detectTiming = featureTimings.measure("replenish_keypoints");
     cv::Mat mask(image.size(), CV_8UC1, cv::Scalar(255));
     std::vector<cv::KeyPoint> keys;
     const int radius = int(std::ceil(temporalParameters_.track_min_distance));
@@ -567,9 +636,11 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
     }
     frameOut->resetKeypoints(cameraIndex, keys);
   } else {
+    auto detectTiming = featureTimings.measure("detect_keypoints");
     frameOut->detect(cameraIndex);
   }
 
+  timing::FrameTimings stereoTimings(featureTimings.enabled());
   auto processRightCamera = [&]() {
     // Left-to-right LK; right features inherit the left track identity (VINS ids_right = ids).
     std::lock_guard<std::mutex> rightLock(*featureDetectorMutexes_[1]);
@@ -577,10 +648,13 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
     const kinematics::Transformation T_WC1 =
         T_WC * frameOut->T_SC(0)->inverse() * (*frameOut->T_SC(1));
     prepareExtractor(1, frameOut, T_WC1);
+    auto stereoTiming = stereoTimings.measure("stereo_optical_flow");
     const auto rightKeys = TemporalFeatureTracker::trackStereo(
         leftPyramid, frameOut->image(0).size(), frameOut->image(1),
         candidateKeys, temporalParameters_.track_max_fb_error);
     frameOut->resetKeypoints(1, rightKeys);
+    stereoTiming.stop();
+    auto descriptorTiming = stereoTimings.measure("describe_stereo");
     frameOut->describe(1);
     frameOut->computeBackProjections(1);
   };
@@ -588,8 +662,11 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
   std::vector<FeatureTrack> cam0Tracks;
   std::vector<int> candidateToCam0;
   auto processPrimaryCamera = [&]() {
+    auto descriptorTiming = featureTimings.measure("describe_primary");
     frameOut->describe(cameraIndex);
+    descriptorTiming.stop();
     if (useTemporal) {
+      auto stage = featureTimings.measure("commit_tracks");
       std::vector<cv::KeyPoint> keys;
       keys.reserve(frameOut->numKeypoints(cameraIndex));
       if (runStereoWithCam0) candidateToCam0.assign(candidateKeys.size(), -1);
@@ -612,6 +689,7 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
       for (size_t k = 0; k < cam0Tracks.size(); ++k)
         frameOut->setFeatureTrack(cameraIndex, k, cam0Tracks[k]);
     }
+    auto backProjectTiming = featureTimings.measure("backproject_primary");
     frameOut->computeBackProjections(cameraIndex);
   };
 
@@ -626,6 +704,7 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
   }
 
   if (runStereoWithCam0) {
+    auto stage = featureTimings.measure("reconcile_stereo_tracks");
     const size_t rightCount = frameOut->numKeypoints(1);
     std::vector<size_t> keptRight;
     keptRight.reserve(rightCount);
@@ -666,6 +745,8 @@ bool Frontend::detectAndDescribe(size_t cameraIndex, std::shared_ptr<okvis::Mult
     }
   }
 
+  featureTimings.logBriskFeatures(frameOut->timestamp().toNSec(), cameraIndex,
+                                  startedAt, stereoTimings);
   return true;
 }
 
@@ -1213,6 +1294,7 @@ bool Frontend::processPendingLoopClosures(Estimator& estimator, const ViParamete
 bool Frontend::dataAssociationAndInitialization(
     Estimator &estimator, const okvis::ViParameters& params,
     std::shared_ptr<okvis::MultiFrame> framesInOut, bool kfPrior, bool* asKeyframe) {
+  timing::FrameTimings timings(frameTimingsEnabled_);
 
   // match new keypoints to existing landmarks/keypoints
   // initialise new landmarks (states)
@@ -1234,25 +1316,27 @@ bool Frontend::dataAssociationAndInitialization(
   if (estimator.numFrames() > 1) {
 
     // match to all landmarks
+    auto mapTiming = timings.measure("match_local_map");
     TimerSwitchable matchMapTimer("2.01 match to map");
     switch (distortionType) {
       case okvis::cameras::NCameraSystem::RadialTangential: {
         num3dMatches = matchToMap<cameras::PinholeCamera<cameras::RadialTangentialDistortion>>(
-            estimator, params, framesInOut->id());
+            estimator, params, framesInOut->id(), nullptr, &timings);
         break;
       }
       case okvis::cameras::NCameraSystem::Equidistant: {
         num3dMatches = matchToMap<cameras::PinholeCamera<cameras::EquidistantDistortion>>(
-            estimator, params, framesInOut->id());
+            estimator, params, framesInOut->id(), nullptr, &timings);
         break;
       }
       case okvis::cameras::NCameraSystem::RadialTangential8: {
         num3dMatches = matchToMap<cameras::PinholeCamera<cameras::RadialTangentialDistortion8>>(
-            estimator, params, framesInOut->id());
+            estimator, params, framesInOut->id(), nullptr, &timings);
         break;
       }
       case okvis::cameras::NCameraSystem::NoDistortion: {
-        num3dMatches = matchToMap<cameras::EucmCamera>(estimator, params, framesInOut->id());
+        num3dMatches = matchToMap<cameras::EucmCamera>(
+            estimator, params, framesInOut->id(), nullptr, &timings);
         break;
       }
       default:
@@ -1260,6 +1344,7 @@ bool Frontend::dataAssociationAndInitialization(
         break;
     }
     matchMapTimer.stop();
+    mapTiming.stop();
 
     // check tracking quality
     trackingQuality = estimator.trackingQuality(StateId(framesInOut->id()));
@@ -1278,26 +1363,27 @@ bool Frontend::dataAssociationAndInitialization(
 
     // do motion stereo
     if(!trackingLost_ || !isInitialized_) {
+      auto stage = timings.measure("match_motion_stereo");
       bool rotationOnly = false;
       TimerSwitchable matchMotionStereoTimer("2.02 match motion stereo");
       switch (distortionType) {
         case okvis::cameras::NCameraSystem::RadialTangential: {
           matchMotionStereo<cameras::PinholeCamera<cameras::RadialTangentialDistortion>>(
-              estimator, params, framesInOut->id(), rotationOnly);
+              estimator, params, framesInOut->id(), rotationOnly, timings);
           break;
         }
         case okvis::cameras::NCameraSystem::Equidistant: {
           matchMotionStereo<cameras::PinholeCamera<cameras::EquidistantDistortion>>(
-              estimator, params, framesInOut->id(), rotationOnly);
+              estimator, params, framesInOut->id(), rotationOnly, timings);
           break;
         }
         case okvis::cameras::NCameraSystem::RadialTangential8: {
           matchMotionStereo<cameras::PinholeCamera<cameras::RadialTangentialDistortion8>>(
-              estimator, params, framesInOut->id(), rotationOnly);
+              estimator, params, framesInOut->id(), rotationOnly, timings);
           break;
         }
         case okvis::cameras::NCameraSystem::NoDistortion: {
-          matchMotionStereo<cameras::EucmCamera>(estimator, params, framesInOut->id(), rotationOnly);
+          matchMotionStereo<cameras::EucmCamera>(estimator, params, framesInOut->id(), rotationOnly, timings);
           break;
         }
         default:
@@ -1316,6 +1402,7 @@ bool Frontend::dataAssociationAndInitialization(
     //OKVIS_ASSERT_TRUE(Exception, estimator.areLandmarksInFrontOfCameras(), "after match motion stereo")
 
     // keyframe decision, at the moment only landmarks that match with keyframe are initialised
+    auto keyframeTiming = timings.measure("select_keyframe");
     if(kfPrior){
       *asKeyframe = true;
      }
@@ -1328,7 +1415,9 @@ bool Frontend::dataAssociationAndInitialization(
 
   // Results contain no graph references. Only this owner thread applies them,
   // after fresh geometric verification against the current camera frame.
+  auto loopTiming = timings.measure("apply_place_recognition_results");
   applyPlaceRecognitionResults(estimator, params, framesInOut, kfPrior, asKeyframe);
+  loopTiming.stop();
 
 
 #ifdef OKVIS_USE_NN
@@ -1374,6 +1463,7 @@ bool Frontend::dataAssociationAndInitialization(
 
   // do stereo match -- get new landmarks only when this is a keyframe
   if(*asKeyframe) {
+    auto stage = timings.measure("match_stereo");
     TimerSwitchable matchStereoTimer("2.10 match stereo");
     switch (distortionType) {
       case okvis::cameras::NCameraSystem::RadialTangential: {
@@ -1406,6 +1496,7 @@ bool Frontend::dataAssociationAndInitialization(
   }
 
   // remove outliers, as the last matching step may have introduced some:
+  auto outlierTiming = timings.measure("remove_outliers");
   switch (distortionType) {
   case okvis::cameras::NCameraSystem::RadialTangential: {
     removeOutliers<cameras::PinholeCamera<cameras::RadialTangentialDistortion>>(
@@ -1426,6 +1517,7 @@ bool Frontend::dataAssociationAndInitialization(
     OKVIS_THROW(Exception, "Unsupported distortion type.")
     break;
   } //ToDo:EUCM
+  outlierTiming.stop();
 
 #ifdef OKVIS_USE_NN
   if(params.frontend.use_cnn) {
@@ -1470,30 +1562,45 @@ bool Frontend::dataAssociationAndInitialization(
     }
   }
 #endif
+  auto cleanTiming = timings.measure("clean_unobserved_landmarks");
   estimator.cleanUnobservedLandmarks();
+  cleanTiming.stop();
 
   // VINS predictPtsInNextFrame(): latest 3D estimates of this frame's tracks seed the
   // next image's LK initial flow.
   if (params.frontend.use_temporal_tracking) {
-    std::map<uint64_t, Eigen::Vector3d> trackPoints;
-    for (size_t im = 0; im < framesInOut->numFrames(); ++im)
-      for (size_t k = 0; k < framesInOut->numKeypoints(im); ++k) {
-        const auto track = framesInOut->featureTrack(im, k);
-        const LandmarkId landmark(framesInOut->landmarkId(im, k));
-        if (!track.id || !landmark.isInitialised() || !estimator.isLandmarkAdded(landmark)
-            || !estimator.isLandmarkInitialised(landmark)
-            || !estimator.isObserved(KeypointIdentifier{framesInOut->id(), im, k})) continue;
-        MapPoint2 point;
-        if (!estimator.getLandmark(landmark, point) || !point.point.allFinite()
-            || std::abs(point.point[3]) < 1.e-12) continue;
-        trackPoints[track.id] = point.point.head<3>() / point.point[3];
-      }
-    submitTrackPoints(trackPoints);
+    auto stage = timings.measure("update_map_track_points");
+    TrackPoints trackPoints;
+    std::vector<KeypointIdentifier> observations;
+    estimator.getObservedKeypoints(StateId(framesInOut->id()), observations);
+    for (const auto& observation : observations) {
+      const size_t im = observation.cameraIndex;
+      const size_t k = observation.keypointIndex;
+      if (im >= framesInOut->numFrames() || k >= framesInOut->numKeypoints(im)) continue;
+      const auto track = framesInOut->featureTrack(im, k);
+      const LandmarkId landmark(framesInOut->landmarkId(im, k));
+      if (!track.id || !landmark.isInitialised()) continue;
+      Estimator::LandmarkEstimate point;
+      if (!estimator.getLandmarkEstimate(landmark, point) || !point.isInitialised
+          || !point.point.allFinite() || std::abs(point.point[3]) < 1.e-12) continue;
+      trackPoints[track.id] = point.point.head<3>() / point.point[3];
+    }
+    if (!trackPoints.empty()) {
+      // Publish the latest estimate without waiting for image extraction.
+      auto points = std::make_shared<const TrackPoints>(std::move(trackPoints));
+      std::vector<std::shared_ptr<const TrackPoints>> feedback(numCameras_, points);
+      std::lock_guard<std::mutex> lock(trackPointFeedbackMutex_);
+      pendingTrackPointFeedback_.swap(feedback);
+    }
   }
 
   if (*asKeyframe && isInitialized_
-      && (params.estimator.do_loop_closures || !componentDBows_.empty()))
+      && (params.estimator.do_loop_closures || !componentDBows_.empty())) {
+    auto stage = timings.measure("submit_place_recognition");
     submitPlaceRecognitionKeyframe(estimator, params, framesInOut);
+  }
+
+  timings.logVisualAssociation(framesInOut->timestamp().toNSec(), framesInOut->id());
 
   // Monocular tracks need several images and parallax before they can enter the map.
   // Keep the bootstrap alive while image tracking is healthy, including pure rotation.
@@ -1550,6 +1657,10 @@ void Frontend::clear()
   trackingLost_ = false; // Is the tracking currently lost?
   for (size_t im = 0; im < temporalTrackers_.size(); ++im) {
     std::lock_guard<std::mutex> lock(*featureDetectorMutexes_[im]);
+    {
+      std::lock_guard<std::mutex> feedbackLock(trackPointFeedbackMutex_);
+      pendingTrackPointFeedback_[im].reset();
+    }
     temporalTrackers_[im]->reset();
   }
 }
@@ -1670,18 +1781,29 @@ bool Frontend::doWeNeedANewKeyframe(const Estimator &estimator,
 template <class CAMERA_GEOMETRY>
 int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params,
                          const uint64_t currentFrameId,
-                         const std::set<LandmarkId>* loopClosureLandmarksToUseExclusively) {
+                         const std::set<LandmarkId>* loopClosureLandmarksToUseExclusively,
+                         timing::FrameTimings* frameTimings) {
 
   if (estimator.numFrames() < 2) {
     // just starting, so yes, we need this as a new keyframe
     return 0;
   }
 
+  timing::FrameTimings disabledTimings(false);
+  auto& timings = frameTimings ? *frameTimings : disabledTimings;
+  using Duration = timing::FrameTimings::Clock::duration;
+  const auto record = [&](const char* name, Duration elapsed) {
+    timings.record(name, timing::FrameTimings::milliseconds(elapsed));
+  };
+
+  auto copyTiming = timings.measure("map_copy_landmarks");
   TimerSwitchable mapCopyTimer("2.01.1 Copy map landmarks");
   // get all landmarks
-  MapPoints pointMap;
-  estimator.getLandmarks(pointMap);
+  std::vector<Estimator::LandmarkForMatching> pointMap;
+  std::vector<KeypointIdentifier> observations;
+  estimator.getLandmarkMatchingData(pointMap, observations);
   mapCopyTimer.stop();
+  copyTiming.stop();
   if (pointMap.empty() && params.frontend.use_temporal_tracking
       && !loopClosureLandmarksToUseExclusively) return 0;
 
@@ -1696,51 +1818,70 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
   int ctr = 0;
   // Resolve identities from live backend observations on every admitted frame.
   // Graph merges/outlier removal are authoritative; image tracks never retain graph pointers.
-  const auto current = estimator.multiFrame(StateId(currentFrameId));
+  const StateId currentId(currentFrameId);
+  const auto current = estimator.multiFrame(currentId);
   if (params.frontend.use_temporal_tracking && !loopClosureLandmarksToUseExclusively) {
+    auto indexTiming = timings.measure("map_index_temporal_bindings");
+    struct Binding {
+      LandmarkId landmark;
+      bool ambiguous = false;
+    };
+    std::unordered_map<uint64_t, Binding> bindings;
+    for (size_t im = 0; im < current->numFrames(); ++im) {
+      for (size_t k = 0; k < current->numKeypoints(im); ++k) {
+        const auto track = current->featureTrack(im, k);
+        if (track.mature(params.frontend.track_min_length) && !current->landmarkId(im, k)) {
+          bindings.try_emplace(track.id);
+        }
+      }
+    }
     std::set<StateId> live(estimator.keyFrames().begin(), estimator.keyFrames().end());
     live.insert(estimator.imuFrames().begin(), estimator.imuFrames().end());
     // Track IDs are global; with VINS stereo tracking cam1 inherits cam0 IDs, so a binding
     // observed in any camera identifies the same physical point in every camera.
-    std::map<uint64_t, LandmarkId> bindings;
-    std::set<uint64_t> ambiguous;
     for (const auto& id : live) {
-      if (id == StateId(currentFrameId)) continue;
+      if (id == currentId) continue;
       const auto older = estimator.multiFrame(id);
       for (size_t im = 0; im < older->numFrames(); ++im) {
         for (size_t k = 0; k < older->numKeypoints(im); ++k) {
-          const auto track = older->featureTrack(im, k);
+          const auto bound = bindings.find(older->featureTrack(im, k).id);
+          if (bound == bindings.end() || bound->second.ambiguous) continue;
           const LandmarkId landmark(older->landmarkId(im, k));
-          if (!track.id || !pointMap.count(landmark) || !pointMap.at(landmark).isInitialised
+          auto& binding = bound->second;
+          Estimator::LandmarkEstimate estimate;
+          if (!landmark.isInitialised() || landmark == binding.landmark
+              || !estimator.getLandmarkEstimate(landmark, estimate) || !estimate.isInitialised
               || !estimator.isObserved(KeypointIdentifier{id.value(), im, k})) continue;
-          const auto inserted = bindings.emplace(track.id, landmark);
-          if (!inserted.second && inserted.first->second != landmark) ambiguous.insert(track.id);
+          if (binding.landmark.isInitialised()) binding.ambiguous = true;
+          else binding.landmark = landmark;
         }
       }
     }
+    indexTiming.stop();
+    auto bindTiming = timings.measure("map_bind_temporal_observations");
     for (size_t im = 0; im < current->numFrames(); ++im) {
       std::set<LandmarkId> used;
       const auto camera = current->geometryAs<CAMERA_GEOMETRY>(im);
-      const auto T_CW = (estimator.pose(StateId(currentFrameId))
-          * estimator.extrinsics(StateId(currentFrameId), im)).inverse();
+      const auto T_CW = (estimator.pose(currentId) * estimator.extrinsics(currentId, im)).inverse();
       const double f = .5 * (camera->focalLengthU() + camera->focalLengthV());
       const double threshold = 3.0 + f * (params.imu.use ? .06 : .34);
       for (size_t k = 0; k < current->numKeypoints(im); ++k) {
         const auto track = current->featureTrack(im, k);
-        if (!track.mature(params.frontend.track_min_length) || ambiguous.count(track.id)
-            || current->landmarkId(im, k)) continue;
+        if (!track.mature(params.frontend.track_min_length) || current->landmarkId(im, k)) continue;
         const auto bound = bindings.find(track.id);
-        if (bound == bindings.end() || used.count(bound->second)) continue;
-        const auto& point = pointMap.at(bound->second);
-        if (point.classification == 10 || point.classification == 11) continue;
+        if (bound == bindings.end() || bound->second.ambiguous) continue;
+        const LandmarkId landmark = bound->second.landmark;
+        Estimator::LandmarkEstimate point;
+        if (used.count(landmark) || !estimator.getLandmarkEstimate(landmark, point)
+            || point.classification == 10 || point.classification == 11) continue;
         Eigen::Vector2d measured, projected;
         current->getKeypoint(im, k, measured);
         if (camera->projectHomogeneous(T_CW * Eigen::Vector4d(point.point), &projected)
                 != cameras::ProjectionStatus::Successful
             || !projected.allFinite() || (measured - projected).norm() > threshold) continue;
-        current->setLandmarkId(im, k, bound->second.value(), FeatureAssociation::TemporalTrack);
-        estimator.addObservation<CAMERA_GEOMETRY>(bound->second, StateId(currentFrameId), im, k);
-        used.insert(bound->second);
+        current->setLandmarkId(im, k, landmark.value(), FeatureAssociation::TemporalTrack);
+        estimator.addObservation<CAMERA_GEOMETRY>(landmark, currentId, im, k);
+        used.insert(landmark);
         ++ctr;
       }
     }
@@ -1754,6 +1895,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
   // transforms for the next frame, loop correction or online calibration.
   AlignedMap<std::pair<StateId, size_t>, kinematics::Transformation> observationCameraPoses;
   size_t observationVisits = 0;
+  Duration descriptorTime{}, descriptorMatchTime{}, initialisedInsertTime{};
   for (size_t im = 0; im < params.nCameraSystem.numCameras(); ++im) {
 
     // the current frame to match
@@ -1772,6 +1914,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     const double maxU = multiFrame->geometryAs<CAMERA_GEOMETRY>(im)->imageWidth() + reprThreshold;
     const double maxV = multiFrame->geometryAs<CAMERA_GEOMETRY>(im)->imageHeight() + reprThreshold;
 
+    const auto descriptorStart = timings.now();
     TimerSwitchable descriptorTimer("2.01.2 Prepare map descriptors");
     // Build directly in the owning container used by both matching passes.
     // Avoid copying every map node and its Eigen observation matrices.
@@ -1798,10 +1941,11 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     descriptorPool[im] = cv::Mat(
         int(numDescriptorsToKeep) * int(pointMap.size()), descCols, descType);
     uchar* dataPtr = descriptorPool[im].data;
-    for(MapPoints::const_iterator it = pointMap.begin(); it != pointMap.end(); ++it) {
-      if (linkedLandmarks.count(it->first)) continue;
+    for (const auto& landmark : pointMap) {
+      const LandmarkId landmarkId = landmark.id;
+      if (linkedLandmarks.count(landmarkId)) continue;
       if(loopClosureLandmarksToUseExclusively) {
-        if(!loopClosureLandmarksToUseExclusively->count(it->first)) {
+        if(!loopClosureLandmarksToUseExclusively->count(landmarkId)) {
           continue; // skip non-loop-closure points in this case
         }
       }
@@ -1810,7 +1954,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       landmarkToMatch.is3d = false;
 
       // FoV check
-      const Eigen::Vector4d hp_W = it->second.point;
+      const Eigen::Vector4d hp_W = landmark.estimate.point;
       landmarkToMatch.p_W = hp_W.head<3>()/hp_W[3];
       const Eigen::Vector3d r_W = landmarkToMatch.p_W- T_WC1.r();
       const Eigen::Vector3d e_W = r_W.normalized();
@@ -1837,22 +1981,18 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       landmarkToMatch.projection = kp;
 
       // distinguish whether to consider as 3D point or not.
-      const double quality = it->second.quality;
+      const double quality = landmark.estimate.quality;
 
       // obtain map point descriptor, and do some pruning.
-      std::vector<double> bestScores(numDescriptorsToKeep, 1.0);
+      std::array<double, numDescriptorsToKeep> bestScores{1.0, 1.0, 1.0};
       landmarkToMatch.descriptors = cv::Mat(
           int(numDescriptorsToKeep), descCols, descType, dataPtr);
       landmarkToMatch.e_W.resize(3,numDescriptorsToKeep);
       landmarkToMatch.r_W.resize(3,numDescriptorsToKeep);
-      landmarkToMatch.kids.reserve(numDescriptorsToKeep);
-      const LandmarkId landmarkId = it->first;
       size_t o=0;
-      for (auto obsiter = it->second.observations.rbegin();
-           obsiter != it->second.observations.rend();
-           ++obsiter) {
-
-        const KeypointIdentifier kid = *obsiter;
+      for (size_t end = landmark.firstObservation + landmark.estimate.numObservations;
+           end > landmark.firstObservation; --end) {
+        const KeypointIdentifier& kid = observations[end - 1];
         ++observationVisits;
 
         // remove some descriptors that are unlikely to match
@@ -1914,7 +2054,6 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
           oldFrame->getBackProjection(kid.cameraIndex, kid.keypointIndex, e_C);
           landmarkToMatch.e_W.col(worstIdx) = T_WC_old.C()*e_C.normalized();
           landmarkToMatch.r_W.col(worstIdx) = T_WC_old.r();
-          landmarkToMatch.kids.push_back(kid);
 
           // remember which were used
           o = std::max(o, worstIdx);
@@ -1934,7 +2073,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       }
 
       // check classification
-      if (it->second.classification == 10 || it->second.classification == 11) {
+      if (landmark.estimate.classification == 10 || landmark.estimate.classification == 11) {
         landmarkToMatch.ignore = true;
       }
 
@@ -1942,8 +2081,10 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       landmarksToMatch[landmarkId] = std::move(landmarkToMatch);
     }
     descriptorTimer.stop();
+    descriptorTime += timings.now() - descriptorStart;
 
     // multithreaded matching
+    const auto matchStart = timings.now();
     TimerSwitchable matchingTimer("2.01.3 Match initialised map points");
     const size_t num_matching_threads = size_t(params.frontend.num_matching_threads);
 
@@ -1959,15 +2100,17 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       matchToMapByThread<CAMERA_GEOMETRY>(
           t, num_matching_threads, estimator, params, currentFrameId,
           loopClosureLandmarksToUseExclusively, T_WS1, landmarksToMatch,
-          numKeypoints, pointMap, im, multiFrame, distances, lmIds, hps_W,
+          numKeypoints, im, multiFrame, distances, lmIds, hps_W,
           ctrs, reprErrors);
     });
     for(size_t t = 0; t<num_matching_threads; ++t) {
       reprErr += reprErrors[t];
     }
     matchingTimer.stop();
+    descriptorMatchTime += timings.now() - matchStart;
 
     // now insert observations
+    const auto insertStart = timings.now();
     for(size_t k = 0; k < numKeypoints; ++k) {
       uint64_t previousId = multiFrame->landmarkId(im,k);
       if(lmIds[k].isInitialised()) {
@@ -1990,7 +2133,11 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         ctr++;
       }
     }
+    initialisedInsertTime += timings.now() - insertStart;
   }
+  record("map_prepare_descriptors", descriptorTime);
+  record("map_match_initialised", descriptorMatchTime);
+  record("map_insert_initialised", initialisedInsertTime);
   LOG_EVERY_N(INFO, 100) << "Backend map matching v2: landmarks=" << pointMap.size()
       << ", observation visits=" << observationVisits
       << ", cached observation camera poses=" << observationCameraPoses.size()
@@ -2014,7 +2161,10 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     }
     numInitIter += 2;
   }
+  // These steps can repeat during pose polishing or recovery.
+  Duration inlierTime{}, poseSetupTime{}, poseSolveTime{}, outlierTime{}, newestSolveTime{};
   const auto countVisualInliers = [&](const kinematics::Transformation& T_WS_check) {
+    const auto start = timings.now();
     int inliers = 0;
     for (size_t im = 0; im < multiFrame->numFrames(); ++im) {
       const kinematics::Transformation T_CiW = (T_WS_check * (*multiFrame->T_SC(im))).inverse();
@@ -2023,8 +2173,9 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         const uint64_t lmId = multiFrame->landmarkId(im, k);
         if (!lmId) continue;
         Eigen::Vector2d pt, proj;
-        MapPoint2 lm;
-        if (!multiFrame->getKeypoint(im, k, pt) || !estimator.getLandmark(LandmarkId(lmId), lm))
+        Estimator::LandmarkEstimate lm;
+        if (!multiFrame->getKeypoint(im, k, pt)
+            || !estimator.getLandmarkEstimate(LandmarkId(lmId), lm))
           continue;
         if (camera->projectHomogeneous(T_CiW * Eigen::Vector4d(lm.point), &proj)
                 == cameras::ProjectionStatus::Successful
@@ -2033,7 +2184,14 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         }
       }
     }
+    inlierTime += timings.now() - start;
     return inliers;
+  };
+  const auto pruneOutliers = [&] {
+    const auto start = timings.now();
+    const int remaining = removeOutliers<CAMERA_GEOMETRY>(estimator, params.nCameraSystem, multiFrame);
+    outlierTime += timings.now() - start;
+    return remaining;
   };
 
   bool secondRansac = false;
@@ -2041,8 +2199,11 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
   kinematics::Transformation T_WS_ransac;
   int firstRansacInliers = 0;
   if(runRansac) {
-    firstRansacSuccess = runRansac3d2d(estimator, multiFrame->cameraSystem(), multiFrame,
-                                       runRansac, ransacRemoveOutliers);
+    {
+      auto stage = timings.measure("map_initial_ransac");
+      firstRansacSuccess = runRansac3d2d(estimator, multiFrame->cameraSystem(), multiFrame,
+                                         runRansac, ransacRemoveOutliers);
+    }
     T_WS1 = estimator.pose(StateId(currentFrameId));
     if (firstRansacSuccess) {
       T_WS_ransac = T_WS1;
@@ -2057,6 +2218,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
                                   int maxIter,
                                   kinematics::Transformation* poseOut) {
     if (!poseOut) return false;
+    const auto setupStart = timings.now();
     ceres::PoseManifold poseManifold;
     ::ceres::CauchyLoss loss(3.0);
     ceres::PoseParameterBlock pose(initialPose, currentFrameId);
@@ -2083,8 +2245,8 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       for (size_t k = 0; k < multiFrame->numKeypoints(im); ++k) {
         const uint64_t lmId = multiFrame->landmarkId(im, k);
         if (!lmId) continue;
-        MapPoint2 lm;
-        if (!estimator.getLandmark(LandmarkId(lmId), lm) || !lm.isInitialised) continue;
+        Estimator::LandmarkEstimate lm;
+        if (!estimator.getLandmarkEstimate(LandmarkId(lmId), lm) || !lm.isInitialised) continue;
         const Eigen::Vector4d hp(lm.point);
         if (!hp.allFinite() || std::abs(hp[3]) < 1.0e-12) continue;
         Eigen::Vector2d pixel;
@@ -2108,6 +2270,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         ++residualCount;
       }
     }
+    poseSetupTime += timings.now() - setupStart;
     if (residualCount < 12) return false;
     ::ceres::Solver::Options solverOptions;
     solverOptions.num_threads = 1;
@@ -2116,7 +2279,9 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     solverOptions.max_solver_time_in_seconds = 0.004;
     solverOptions.minimizer_progress_to_stdout = false;
     ::ceres::Solver::Summary summary;
+    const auto solveStart = timings.now();
     ::ceres::Solve(solverOptions, &problem, &summary);
+    poseSolveTime += timings.now() - solveStart;
     if (!summary.IsSolutionUsable() || !pose.estimate().T().allFinite()) return false;
     *poseOut = pose.estimate();
     return true;
@@ -2124,6 +2289,12 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
 
   // do optimisation
   std::vector<StateId> updatedStatesRealtime;
+  const auto optimiseNewest = [&](int numIterations) {
+    const auto start = timings.now();
+    estimator.optimiseRealtimeGraph(numIterations, updatedStatesRealtime,
+                                    params.estimator.realtime_num_threads, false, true, isInitialized_);
+    newestSolveTime += timings.now() - start;
+  };
   if(!loopClosureLandmarksToUseExclusively && ctr > 3) {
     bool fastRefined = false;
     if (isInitialized_ && ctr >= 15) {
@@ -2135,13 +2306,12 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         if (firstRansacSuccess && firstRansacInliers >= 12
             && postOptInliers < std::max(12, firstRansacInliers / 2)) {
           estimator.setPose(StateId(currentFrameId), T_WS_ransac);
-          removeOutliers<CAMERA_GEOMETRY>(estimator, params.nCameraSystem, multiFrame);
+          pruneOutliers();
           T_WS1 = T_WS_ransac;
           fastRefined = true;
         } else if (postOptInliers >= 12) {
           estimator.setPose(StateId(currentFrameId), refinedPose);
-          const int remaining = removeOutliers<CAMERA_GEOMETRY>(
-              estimator, params.nCameraSystem, multiFrame);
+          const int remaining = pruneOutliers();
           if (remaining < ctr && remaining >= 12) {
             kinematics::Transformation polishedPose;
             if (refinePoseOnly(refinedPose, 2, &polishedPose)
@@ -2155,9 +2325,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       }
     }
     if (!fastRefined) {
-      estimator.optimiseRealtimeGraph(
-          numInitIter, updatedStatesRealtime, params.estimator.realtime_num_threads,
-          false, true, isInitialized_);
+      optimiseNewest(numInitIter);
       const kinematics::Transformation T_WS_opt = estimator.pose(StateId(currentFrameId));
       const int postOptInliers = firstRansacSuccess ? countVisualInliers(T_WS_opt) : 0;
       if (firstRansacSuccess && firstRansacInliers >= 12
@@ -2166,17 +2334,11 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         // consensus. Keep the RANSAC pose and verified visual observations so the subsequent
         // full-window optimisation (with unfrozen velocity/bias) can jointly recover.
         estimator.setPose(StateId(currentFrameId), T_WS_ransac);
-        removeOutliers<CAMERA_GEOMETRY>(estimator,
-                                        params.nCameraSystem,
-                                        estimator.multiFrame(StateId(currentFrameId)));
+        pruneOutliers();
         T_WS1 = T_WS_ransac;
       } else {
-        /*int numInliers = */removeOutliers<CAMERA_GEOMETRY>(estimator,
-                                        params.nCameraSystem,
-                                        estimator.multiFrame(StateId(currentFrameId)));
-        estimator.optimiseRealtimeGraph(
-          2, updatedStatesRealtime, params.estimator.realtime_num_threads,
-          false, true, isInitialized_);
+        pruneOutliers();
+        optimiseNewest(2);
         T_WS1 = estimator.pose(StateId(currentFrameId));
       }
     }
@@ -2188,6 +2350,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
 
   // now the non-initialised ones
   TimerSwitchable uninitialisedTimer("2.01.5 Match uninitialised map points");
+  Duration immatureMatchTime{}, immatureInsertTime{};
   for (size_t im = 0; im < params.nCameraSystem.numCameras(); ++im) {
     // the current frame to match
     const MultiFramePtr multiFrame = estimator.multiFrame(StateId(currentFrameId));
@@ -2210,14 +2373,17 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     AlignedVector<Eigen::Vector4d> hps_W(numKeypoints, Eigen::Vector4d::Zero());
     std::vector<size_t> ctrs(num_matching_threads);
 
+    const auto matchStart = timings.now();
     matchingWorkerPool().runParallel(num_matching_threads, [&](size_t t) {
       matchToMapByThreadUnitialised<CAMERA_GEOMETRY>(
           t, num_matching_threads, estimator, params, currentFrameId,
           loopClosureLandmarksToUseExclusively, T_WS1, landmarksToMatchVec[im],
-          numKeypoints, pointMap, im, multiFrame, distances, lmIds, hps_W, ctrs);
+          numKeypoints, im, multiFrame, distances, lmIds, hps_W, ctrs);
     });
+    immatureMatchTime += timings.now() - matchStart;
 
     // now insert observations
+    const auto insertStart = timings.now();
     for(size_t k = 0; k < numKeypoints; ++k) {
       uint64_t previousId = multiFrame->landmarkId(im,k);
       if(lmIds[k].isInitialised()) {
@@ -2288,9 +2454,12 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         ctr++;
       }
     }
+    immatureInsertTime += timings.now() - insertStart;
   }
   //OKVIS_ASSERT_TRUE(Exception, estimator.areLandmarksInFrontOfCameras(), "after non-initialised match to map")
   uninitialisedTimer.stop();
+  record("map_match_uninitialised", immatureMatchTime);
+  record("map_verify_and_insert_uninitialised", immatureInsertTime);
 
   // merge landmarks, if loop-closure matching
   if(loopClosureLandmarksToUseExclusively) {
@@ -2301,17 +2470,19 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
   if (secondRansac) {
     TimerSwitchable recoveryTimer("2.01.6 Recovery pose refinement");
     LOG(INFO) << "Running RANSAC also with uninitialised landmarks";
-    const bool ransacSuccess = runRansac3d2d(estimator, multiFrame->cameraSystem(), multiFrame,
-                                             secondRansac, ransacRemoveOutliers);
+    bool ransacSuccess;
+    {
+      auto stage = timings.measure("map_recovery_ransac");
+      ransacSuccess = runRansac3d2d(estimator, multiFrame->cameraSystem(), multiFrame,
+                                     secondRansac, ransacRemoveOutliers);
+    }
     T_WS1 = estimator.pose(StateId(currentFrameId));
     const kinematics::Transformation T_WS_secondRansac = T_WS1;
     const int secondRansacInliers = ransacSuccess ? countVisualInliers(T_WS_secondRansac) : 0;
     if (!ransacSuccess) {
       numInitIter += 4;
     }
-    estimator.optimiseRealtimeGraph(
-    numInitIter, updatedStatesRealtime, params.estimator.realtime_num_threads,
-        false, true, isInitialized_);
+    optimiseNewest(numInitIter);
     if (ransacSuccess && secondRansacInliers >= 12) {
       const int postRecoveryInliers = countVisualInliers(estimator.pose(StateId(currentFrameId)));
       if (postRecoveryInliers < std::max(12, secondRansacInliers / 2)) {
@@ -2321,6 +2492,12 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     }
   }
   //OKVIS_ASSERT_TRUE(Exception, estimator.areLandmarksInFrontOfCameras(), "after match to map")
+
+  record("map_count_inliers", inlierTime);
+  record("map_pose_problem_setup", poseSetupTime);
+  record("map_pose_solve", poseSolveTime);
+  record("map_prune_outliers", outlierTime);
+  record("map_optimise_newest_state", newestSolveTime);
 
   return ctr;
 }
@@ -2333,7 +2510,7 @@ void Frontend::matchToMapByThread(
     const std::set<LandmarkId>* loopClosureLandmarksToUseExclusively,
     const kinematics::Transformation& T_WS1,
     const AlignedMap<LandmarkId, LandmarkToMatch>& landmarksToMatch,
-    size_t numKeypoints, const MapPoints& pointMap,
+    size_t numKeypoints,
     size_t im, const MultiFramePtr&  multiFrame, std::vector<double>& distances,
     std::vector<LandmarkId>& lmIds, AlignedVector<Eigen::Vector4d>& hps_W,
     std::vector<size_t>& ctrs,
@@ -2455,7 +2632,7 @@ void Frontend::matchToMapByThreadUnitialised(
     const std::set<LandmarkId>* loopClosureLandmarksToUseExclusively,
     const kinematics::Transformation& T_WS1,
     const AlignedMap<LandmarkId, LandmarkToMatch>& landmarksToMatch,
-    size_t numKeypoints, const MapPoints& pointMap,
+    size_t numKeypoints,
     size_t im, const MultiFramePtr&  multiFrame, std::vector<double>& distances,
     std::vector<LandmarkId>& lmIds, AlignedVector<Eigen::Vector4d>& hps_W,
     std::vector<size_t>& ctrs) const {
@@ -2594,9 +2771,11 @@ struct MatchInfo {
 
 template <class CAMERA_GEOMETRY>
 int Frontend::matchMotionStereo(Estimator& estimator, const ViParameters &params,
-                                 const uint64_t currentFrameId, bool& rotationOnly) {
+                                 const uint64_t currentFrameId, bool& rotationOnly,
+                                 timing::FrameTimings& timings) {
   if (params.frontend.use_temporal_tracking)
-    return matchTemporalTracks<CAMERA_GEOMETRY>(estimator, params, currentFrameId, rotationOnly);
+    return matchTemporalTracks<CAMERA_GEOMETRY>(estimator, params, currentFrameId,
+                                                rotationOnly, timings);
   int retCtr = 0;
   rotationOnly = true;
 
@@ -3062,8 +3241,8 @@ int Frontend::removeOutliers(Estimator &estimator,
         if (currentFrame->getKeypoint(im, k, pt)) {
           //Eigen::Vector3d e_Ci;
           //if (currentFrame->getBackProjection(im, k, e_Ci)) {
-          MapPoint2 lm;
-          if (estimator.getLandmark(LandmarkId(lmId), lm)) {
+          Estimator::LandmarkEstimate lm;
+          if (estimator.getLandmarkEstimate(LandmarkId(lmId), lm)) {
             bool remove = false;
             const Eigen::Vector4d hp_W = lm.point;
             Eigen::Vector4d hp_Ci = T_CiW * hp_W;

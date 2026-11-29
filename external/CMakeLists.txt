@@ -25,6 +25,24 @@ if(NOT USE_SYSTEM_DBOW2)
 endif()
 
 if(NOT USE_SYSTEM_CERES)
+  find_package(Git REQUIRED)
+  set(ceres_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/ceres-solver/skip-fixed-residual-evaluation.patch")
+  set(ceres_source "${CMAKE_CURRENT_SOURCE_DIR}/ceres-solver")
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${ceres_patch}"
+    WORKING_DIRECTORY "${ceres_source}"
+    RESULT_VARIABLE ceres_patch_applied
+    OUTPUT_QUIET ERROR_QUIET)
+  if(NOT ceres_patch_applied EQUAL 0)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" apply "${ceres_patch}"
+      WORKING_DIRECTORY "${ceres_source}"
+      RESULT_VARIABLE ceres_patch_result
+      ERROR_VARIABLE ceres_patch_error)
+    if(NOT ceres_patch_result EQUAL 0)
+      message(FATAL_ERROR "Could not apply the bundled Ceres patch: ${ceres_patch_error}")
+    endif()
+  endif()
   if(OPENMP_FOUND)
     set(CERES_THREADING_MODEL OPENMP)
   else()

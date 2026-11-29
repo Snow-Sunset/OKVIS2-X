@@ -8,16 +8,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 #include <glog/logging.h>
 #include <opencv2/imgproc.hpp>
 
 #ifdef OKVIS_USE_HFNET
+#include "HfNetCuda.hpp"
 #include <NvInfer.h>
 #include <cuda_runtime_api.h>
 #endif
@@ -89,6 +93,7 @@ struct TrtEngineRunner {
   cv::Mat inputFloatScratch;
   std::vector<float> scoreHostScratch;
   std::vector<float> descHostScratch;
+  std::unique_ptr<hfnet_cuda::Postprocessor> cudaPostprocessor;
   mutable std::mutex mutex;
 
   ~TrtEngineRunner() {
@@ -263,6 +268,10 @@ struct HfNetExtractor::Impl {
         }
 
         if (scoreOutputIdx >= 0 && descOutputIdx >= 0) {
+          const char* setting = std::getenv("OKVIS_HFNET_CUDA");
+          if (config.cudaPostprocessing.value_or(setting && std::string_view(setting) == "1")) {
+            runner->cudaPostprocessor = std::make_unique<hfnet_cuda::Postprocessor>();
+          }
           localRunner = std::move(runner);
         } else {
           LOG(ERROR) << "HFNet local engine missing expected score/descriptor outputs: "
@@ -340,17 +349,18 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
     return false;
   }
 
-  runner.scoreHostScratch.resize(scoreBinding.elementCount);
-  runner.descHostScratch.resize(descBinding.elementCount);
   auto& scoreHost = runner.scoreHostScratch;
   auto& descHost = runner.descHostScratch;
-  if (cudaMemcpyAsync(scoreHost.data(), scoreBinding.devicePtr,
-                      scoreBinding.byteSize, cudaMemcpyDeviceToHost, runner.stream) != cudaSuccess ||
-      cudaMemcpyAsync(descHost.data(), descBinding.devicePtr,
-                      descBinding.byteSize, cudaMemcpyDeviceToHost, runner.stream) != cudaSuccess ||
-      cudaStreamSynchronize(runner.stream) != cudaSuccess) {
-    return false;
-  }
+  const auto copyOutputMaps = [&] {
+    scoreHost.resize(scoreBinding.elementCount);
+    descHost.resize(descBinding.elementCount);
+    const bool submitted = cudaMemcpyAsync(scoreHost.data(), scoreBinding.devicePtr,
+        scoreBinding.byteSize, cudaMemcpyDeviceToHost, runner.stream) == cudaSuccess
+        && cudaMemcpyAsync(descHost.data(), descBinding.devicePtr, descBinding.byteSize,
+                          cudaMemcpyDeviceToHost, runner.stream) == cudaSuccess;
+    const auto status = cudaStreamSynchronize(runner.stream);
+    return submitted && status == cudaSuccess;
+  };
 
   // Parse score map dimensions.
   int scoreH = runner.inputH;
@@ -388,41 +398,71 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
   const float threshold = impl_->config.keypointThreshold;
   const int nmsR = std::max(1, impl_->config.nmsRadius);
   const int border = std::max(4, nmsR);
-  struct Candidate {
-    int x;
-    int y;
-    float score;
+  const float scaleX = float(gray.cols) / float(scoreW);
+  const float scaleY = float(gray.rows) / float(scoreH);
+  const float kpScaleSize = std::max(8.0f, 6.0f * std::max(scaleX, scaleY));
+  const auto addKeypoint = [&](float subX, float subY, float score) {
+    const float x = std::clamp((subX + 0.5f) * scaleX - 0.5f, 0.0f, float(gray.cols - 1));
+    const float y = std::clamp((subY + 0.5f) * scaleY - 0.5f, 0.0f, float(gray.rows - 1));
+    keypoints.emplace_back(x, y, kpScaleSize, -1.0f, score);
   };
+  const hfnet_cuda::Maps maps{static_cast<const float*>(scoreBinding.devicePtr),
+      static_cast<const float*>(descBinding.devicePtr), scoreW, scoreH, descW, descH, descNchw};
+  const bool cudaLayout = scoreBinding.dtype == nvinfer1::DataType::kFLOAT
+      && descBinding.dtype == nvinfer1::DataType::kFLOAT
+      && scoreBinding.elementCount == size_t(scoreW) * scoreH
+      && descBinding.elementCount == size_t(descW) * descH * kHfNetDescriptorDim;
+  if (runner.cudaPostprocessor && !cudaLayout) {
+    LOG(WARNING) << "HFNet CUDA postprocessing requires FP32 score and descriptor maps.";
+    runner.cudaPostprocessor.reset();
+  }
+  if (runner.cudaPostprocessor) {
+    hfnet_cuda::Postprocessor::Result output;
+    if (runner.cudaPostprocessor->run(maps, threshold, nmsR, maxKeypoints,
+            scaleX, scaleY, minDistancePx, runner.stream, output)) {
+      LOG_FIRST_N(INFO, 1) << "HFNet CUDA postprocessing active (GPU sort and greedy selection)";
+      keypoints.reserve(output.count);
+      descriptors.create(output.count, int(kHfNetDescriptorDim), CV_32FC1);
+      if (output.count > 0) {
+        std::memcpy(descriptors.data, output.descriptors,
+                    size_t(output.count) * kHfNetDescriptorDim * sizeof(float));
+      }
+      for (int i = 0; i < output.count; ++i) {
+        const auto& point = output.points[i];
+        addKeypoint(point.x, point.y, point.score);
+      }
+      return true;
+    }
+    LOG(WARNING) << "HFNet CUDA postprocessing failed. Using CPU postprocessing.";
+    runner.cudaPostprocessor.reset();
+  }
+  if (!copyOutputMaps()) return false;
+
+  using hfnet_cuda::Candidate;
   std::vector<Candidate> candidates;
   candidates.reserve(2048);
-
   for (int y = border; y < scoreH - border; ++y) {
     const float* rowPtr = scoreHost.data() + size_t(y) * size_t(scoreW);
     for (int x = border; x < scoreW - border; ++x) {
       const float val = rowPtr[x];
-      if (val < threshold) continue;
+      if (!(val >= threshold)) continue;
       bool isMax = true;
       for (int dy = -nmsR; dy <= nmsR && isMax; ++dy) {
         const float* nRow = scoreHost.data() + size_t(y + dy) * size_t(scoreW);
         for (int dx = -nmsR; dx <= nmsR; ++dx) {
-          if (dx == 0 && dy == 0) continue;
           if (nRow[x + dx] > val) {
             isMax = false;
             break;
           }
         }
       }
-      if (isMax) {
-        candidates.push_back(Candidate{x, y, val});
-      }
+      if (isMax) candidates.push_back(Candidate{x, y, val});
     }
   }
 
-  std::sort(candidates.begin(), candidates.end(),
-            [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
-
-  const float scaleX = float(gray.cols) / float(scoreW);
-  const float scaleY = float(gray.rows) / float(scoreH);
+  // Match the GPU tie rule by keeping equal scores in scan order.
+  std::stable_sort(candidates.begin(), candidates.end(),
+                   [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
   const float minDistSq = minDistancePx * minDistancePx;
 
   std::vector<Candidate> kept;
@@ -455,8 +495,6 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
   const float descScaleX = float(descW) / float(scoreW);
   const float descScaleY = float(descH) / float(scoreH);
   const size_t descPlaneSize = size_t(descH) * size_t(descW);
-  const float kpScaleSize = std::max(8.0f, 6.0f * std::max(scaleX, scaleY));
-
   for (size_t i = 0; i < nKpts; ++i) {
     const auto& c = kept[i];
     // 1D quadratic sub-pixel peak refinement on the score map to reduce quantization jitter
@@ -479,17 +517,7 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
       }
     }
 
-    const float ox = std::clamp((subX + 0.5f) * scaleX - 0.5f,
-                                0.0f, float(gray.cols - 1));
-    const float oy = std::clamp((subY + 0.5f) * scaleY - 0.5f,
-                                0.0f, float(gray.rows - 1));
-    cv::KeyPoint kp;
-    kp.pt = cv::Point2f(ox, oy);
-    kp.size = kpScaleSize;
-    kp.angle = -1.0f;
-    kp.response = c.score;
-    kp.octave = 0;
-    keypoints.push_back(kp);
+    addKeypoint(subX, subY, c.score);
 
     // Bilinear interpolation in descriptor feature map.
     const float fx = std::clamp((subX + 0.5f) * descScaleX - 0.5f,

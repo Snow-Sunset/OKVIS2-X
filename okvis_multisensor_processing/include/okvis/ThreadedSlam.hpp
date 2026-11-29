@@ -41,6 +41,7 @@
 #include <okvis/assert_macros.hpp>
 
 #include <okvis/ViVisualizer.hpp>
+#include <okvis/timing/FrameTimings.hpp>
 #include <okvis/timing/Timer.hpp>
 #include <okvis/threadsafe/ThreadsafeQueue.hpp>
 #include <okvis/ViSlamBackend.hpp>
@@ -278,6 +279,19 @@ private:
   std::recursive_mutex backendOwnerMutex_;
   struct BackendFrame {
     MultiFramePtr frame;
+    timing::FrameTimings::TimePoint frameStart{};
+    timing::FrameTimings::TimePoint queuedAt{};
+    bool finalDrain = false;
+  };
+  struct BackendTiming {
+    explicit BackendTiming(bool enabled) : stages(enabled) {}
+    void log(const MultiFrame& frame, const char* status) const;
+
+    timing::FrameTimings stages;
+    timing::FrameTimings::TimePoint frameStart{};
+    timing::FrameTimings::TimePoint backendStart{};
+    timing::FrameTimings::TimePoint queuedAt{};
+    bool finalDrain = false;
   };
   std::mutex backendQueueMutex_;
   std::condition_variable backendCondition_;
@@ -291,7 +305,10 @@ private:
   std::exception_ptr backendException_;
   std::unique_ptr<TrackingFrontend> trackingFrontend_;
   MultiFramePtr pendingTrackingFrame_; // Atomically removed from the raw image queue.
-  MultiFramePtr finalTrackingFrame_; // Latest complete unadmitted image; retry only at EOF.
+  timing::FrameTimings::TimePoint pendingTrackingStart_{};
+  std::vector<Frontend::HfNetImageFeatures> pendingHfNetFeatures_;
+  double pendingHfNetExtractionMs_ = 0.0;
+  BackendFrame finalTrackingFrame_; // Latest complete unadmitted image; retry only at EOF.
   std::mutex trackingImuMutex_;
   ImuMeasurementDeque trackingImuMeasurements_;
   std::mutex trackingSnapshotMutex_;
@@ -320,7 +337,7 @@ private:
 
   /// \brief Performs the optimisation, publishing&visualisation preps, and marginalisation.
   void optimisePublishMarginalise(MultiFramePtr multiFrame, const Eigen::Vector3d& gyroReading,
-                                  ImuMeasurementDeque frameImuMeasurements);
+                                  ImuMeasurementDeque frameImuMeasurements, BackendTiming timing);
 
   /// \brief Performs visualisation in the background.
   void visualisationLoop(bool frontendTracking);
@@ -450,6 +467,7 @@ private:
   /// @}
 
   okvis::ViParameters parameters_; ///< The parameters and settings.
+  const bool frameTimingsEnabled_;
 
   std::string finalTrajectoryCsvFileName_; ///< File name of final trajectory log.
   bool rpg_ = false; ///< Use the RPG format for logs rather than EuRoC.

@@ -1,0 +1,145 @@
+diff --git a/include/ceres/solver.h b/include/ceres/solver.h
+index 68438a10..3f39bcf9 100644
+--- a/include/ceres/solver.h
++++ b/include/ceres/solver.h
+@@ -796,6 +796,11 @@ class CERES_EXPORT Solver {
+     // values.
+     bool update_state_every_iteration = false;
+
++    // Evaluate residual blocks whose parameters are all constant. Set to false
++    // to exclude their constant offset from reported costs and skip validating
++    // these residuals during preprocessing. The active problem is unchanged.
++    bool evaluate_fixed_residuals = true;
++
+     // Callbacks that are executed at the end of each iteration of the
+     // Minimizer. An iteration may terminate midway, either due to
+     // numerical failures or because one of the convergence tests has
+diff --git a/internal/ceres/line_search_preprocessor.cc b/internal/ceres/line_search_preprocessor.cc
+index 3109c48b..bee364c1 100644
+--- a/internal/ceres/line_search_preprocessor.cc
++++ b/internal/ceres/line_search_preprocessor.cc
+@@ -83,7 +83,10 @@ bool LineSearchPreprocessor::Preprocess(const Solver::Options& options,
+   }
+
+   pp->reduced_program = program->CreateReducedProgram(
+-      &pp->removed_parameter_blocks, &pp->fixed_cost, &pp->error);
++      &pp->removed_parameter_blocks,
++      &pp->fixed_cost,
++      &pp->error,
++      options.evaluate_fixed_residuals);
+
+   if (pp->reduced_program.get() == nullptr) {
+     return false;
+diff --git a/internal/ceres/program.cc b/internal/ceres/program.cc
+index a5a243df..fef34149 100644
+--- a/internal/ceres/program.cc
++++ b/internal/ceres/program.cc
+@@ -287,14 +287,15 @@ bool Program::IsFeasible(std::string* message) const {
+ std::unique_ptr<Program> Program::CreateReducedProgram(
+     std::vector<double*>* removed_parameter_blocks,
+     double* fixed_cost,
+-    std::string* error) const {
++    std::string* error,
++    const bool evaluate_fixed_residuals) const {
+   CHECK(removed_parameter_blocks != nullptr);
+   CHECK(fixed_cost != nullptr);
+   CHECK(error != nullptr);
+
+   std::unique_ptr<Program> reduced_program = std::make_unique<Program>(*this);
+   if (!reduced_program->RemoveFixedBlocks(
+-          removed_parameter_blocks, fixed_cost, error)) {
++          removed_parameter_blocks, fixed_cost, error, evaluate_fixed_residuals)) {
+     return nullptr;
+   }
+
+@@ -304,14 +305,17 @@ std::unique_ptr<Program> Program::CreateReducedProgram(
+
+ bool Program::RemoveFixedBlocks(std::vector<double*>* removed_parameter_blocks,
+                                 double* fixed_cost,
+-                                std::string* error) {
++                                std::string* error,
++                                const bool evaluate_fixed_residuals) {
+   CHECK(removed_parameter_blocks != nullptr);
+   CHECK(fixed_cost != nullptr);
+   CHECK(error != nullptr);
+
+   std::unique_ptr<double[]> residual_block_evaluate_scratch;
+-  residual_block_evaluate_scratch =
+-      std::make_unique<double[]>(MaxScratchDoublesNeededForEvaluate());
++  if (evaluate_fixed_residuals) {
++    residual_block_evaluate_scratch =
++        std::make_unique<double[]>(MaxScratchDoublesNeededForEvaluate());
++  }
+   *fixed_cost = 0.0;
+
+   bool need_to_call_prepare_for_evaluation = evaluation_callback_ != nullptr;
+@@ -344,6 +348,9 @@ bool Program::RemoveFixedBlocks(std::vector<double*>* removed_parameter_blocks,
+       residual_blocks_[num_active_residual_blocks++] = residual_block;
+       continue;
+     }
++    if (!evaluate_fixed_residuals) {
++      continue;
++    }
+
+     // This is an exceedingly rare case, where the user has residual
+     // blocks which are effectively constant but they are also
+diff --git a/internal/ceres/program.h b/internal/ceres/program.h
+index e2b9bd74..7e8fbb31 100644
+--- a/internal/ceres/program.h
++++ b/internal/ceres/program.h
+@@ -143,8 +143,8 @@ class CERES_NO_EXPORT Program {
+   // removed_parameter_blocks on exit will contain the list of
+   // parameter blocks that were removed.
+   //
+-  // fixed_cost will be equal to the sum of the costs of the residual
+-  // blocks that were removed.
++  // With evaluate_fixed_residuals, fixed_cost is the sum of the removed
++  // residual blocks' costs. Otherwise it is zero.
+   //
+   // If there was a problem, then the function will return a nullptr
+   // pointer and error will contain a human readable description of
+@@ -152,7 +152,8 @@ class CERES_NO_EXPORT Program {
+   std::unique_ptr<Program> CreateReducedProgram(
+       std::vector<double*>* removed_parameter_blocks,
+       double* fixed_cost,
+-      std::string* error) const;
++      std::string* error,
++      bool evaluate_fixed_residuals = true) const;
+
+   // See problem.h for what these do.
+   int NumParameterBlocks() const;
+@@ -177,14 +178,15 @@ class CERES_NO_EXPORT Program {
+   // removed_parameter_blocks on exit will contain the list of
+   // parameter blocks that were removed.
+   //
+-  // fixed_cost will be equal to the sum of the costs of the residual
+-  // blocks that were removed.
++  // With evaluate_fixed_residuals, fixed_cost is the sum of the removed
++  // residual blocks' costs. Otherwise it is zero.
+   //
+   // If there was a problem, then the function will return false and
+   // error will contain a human readable description of the problem.
+   bool RemoveFixedBlocks(std::vector<double*>* removed_parameter_blocks,
+                          double* fixed_cost,
+-                         std::string* message);
++                         std::string* message,
++                         bool evaluate_fixed_residuals);
+
+   // The Program does not own the ParameterBlock or ResidualBlock objects.
+   std::vector<ParameterBlock*> parameter_blocks_;
+diff --git a/internal/ceres/trust_region_preprocessor.cc b/internal/ceres/trust_region_preprocessor.cc
+index e07e369a..cf13b176 100644
+--- a/internal/ceres/trust_region_preprocessor.cc
++++ b/internal/ceres/trust_region_preprocessor.cc
+@@ -385,7 +385,10 @@ bool TrustRegionPreprocessor::Preprocess(const Solver::Options& options,
+   }
+
+   pp->reduced_program = program->CreateReducedProgram(
+-      &pp->removed_parameter_blocks, &pp->fixed_cost, &pp->error);
++      &pp->removed_parameter_blocks,
++      &pp->fixed_cost,
++      &pp->error,
++      options.evaluate_fixed_residuals);
+
+   if (pp->reduced_program.get() == nullptr) {
+     return false;

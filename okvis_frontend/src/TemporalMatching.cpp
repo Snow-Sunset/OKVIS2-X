@@ -5,24 +5,29 @@
 #include <opengv/sac_problems/relative_pose/CentralRelativePoseSacProblem.hpp>
 #include <opengv/sac_problems/relative_pose/RotationOnlySacProblem.hpp>
 #include <cmath>
-#include <map>
-#include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace okvis {
 std::vector<TemporalPair> temporalTrackPairs(const MultiFrame& previous,
     const MultiFrame& current, size_t camera, int minimumLength) {
-  std::map<uint64_t, size_t> indices;
-  std::set<uint64_t> duplicates;
-  for (size_t k = 0; k < previous.numKeypoints(camera); ++k) {
+  std::unordered_map<uint64_t, size_t> indices;
+  const size_t duplicate = previous.numKeypoints(camera);
+  indices.reserve(duplicate);
+  for (size_t k = 0; k < duplicate; ++k) {
     const auto track = previous.featureTrack(camera, k);
-    if (track.id && !indices.emplace(track.id, k).second) duplicates.insert(track.id);
+    if (!track.id) continue;
+    const auto [it, inserted] = indices.emplace(track.id, k);
+    if (!inserted) it->second = duplicate;
   }
   std::vector<TemporalPair> pairs;
-  std::set<uint64_t> used;
+  std::unordered_set<uint64_t> used;
+  used.reserve(current.numKeypoints(camera));
   for (size_t k = 0; k < current.numKeypoints(camera); ++k) {
     const auto track = current.featureTrack(camera, k);
+    if (!track.mature(minimumLength)) continue;
     const auto old = indices.find(track.id);
-    if (!track.mature(minimumLength) || old == indices.end() || duplicates.count(track.id)
+    if (old == indices.end() || old->second == duplicate
         || !used.insert(track.id).second) continue;
     pairs.push_back({old->second, k});
   }
@@ -52,16 +57,20 @@ std::vector<bool> temporalRansac(const MultiFrame& previous, const MultiFrame& c
   rotation.threshold_ = 1.0 - std::cos(angularThreshold);
   rotation.max_iterations_ = 100;
   const bool haveRotation = rotation.computeModel();
+  const size_t rotationCount = haveRotation ? rotation.inliers_.size() : 0;
+  // A rotation explaining over 80% of the rays wins regardless of the relative-pose result.
+  if (rotationCount >= 8 && double(rotationCount) / indices.size() > .8) {
+    for (const auto index : rotation.inliers_) inliers.at(indices.at(size_t(index))) = true;
+    return inliers;
+  }
   using Relative = opengv::sac_problems::relative_pose::CentralRelativePoseSacProblem;
   opengv::sac::Ransac<Relative> relative;
   relative.sac_model_ = std::make_shared<Relative>(adapter, Relative::STEWENIUS, false);
   relative.threshold_ = 2.0 * (1.0 - std::cos(angularThreshold));
   relative.max_iterations_ = 100;
   const bool haveRelative = relative.computeModel();
-  const size_t rotationCount = haveRotation ? rotation.inliers_.size() : 0;
   const size_t relativeCount = haveRelative ? relative.inliers_.size() : 0;
-  const bool useRotation = rotationCount >= 8 &&
-      (rotationCount >= relativeCount || double(rotationCount) / indices.size() > .8);
+  const bool useRotation = rotationCount >= 8 && rotationCount >= relativeCount;
   const auto& selected = useRotation ? rotation.inliers_ : relative.inliers_;
   if ((!useRotation && !haveRelative) || selected.size() < 8
       || selected.size() * 2 < indices.size()) return inliers;

@@ -7,6 +7,7 @@
 #define INCLUDE_OKVIS_HFNET_EXTRACTOR_HPP_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,7 @@ struct HfNetConfig {
   int inputHeight = 480;
   float keypointThreshold = 0.005f;
   int nmsRadius = 4;
+  std::optional<bool> cudaPostprocessing;
 };
 
 /**

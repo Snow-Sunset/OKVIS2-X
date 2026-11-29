@@ -214,6 +214,7 @@ struct ViParameters {
   EstimatorParameters estimator; ///< Estimator parameters.
   OutputParameters output; ///< Output parameters.
   CameraCalibration rgb;  ///< RGB parameters.
+  std::optional<bool> enable_cuda; ///< Select CUDA postprocessing, realtime CUDA solving and frame timings together.
 };
 
 } // namespace okvis

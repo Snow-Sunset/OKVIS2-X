@@ -87,11 +87,10 @@ opengv::absolute_pose::FrameNoncentralAbsoluteAdapter::FrameNoncentralAbsoluteAd
       uint64_t lmId = frame->landmarkId(im, k);
 
       // check if in the map and good enough
-      if (lmId == 0 || !estimator.isLandmarkAdded(okvis::LandmarkId(lmId)))
+      Estimator::LandmarkEstimate landmark;
+      if (lmId == 0 || !estimator.getLandmarkEstimate(okvis::LandmarkId(lmId), landmark))
         continue;
-      okvis::MapPoint2 landmark;
-      estimator.getLandmark(okvis::LandmarkId(lmId), landmark);
-      if (landmark.observations.size() < 2)
+      if (landmark.numObservations < 2)
         continue;
 
       // get it

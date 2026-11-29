@@ -4,11 +4,14 @@ cmake_minimum_required(VERSION 3.8...3.30)
 # newer Boost::headers target to retain compatibility with the FindBoost.cmake
 # shipped in Ubuntu 18.04.
 find_package(Boost REQUIRED)
+find_package(Glog REQUIRED)
 
 set(LIB_NAME okvis_timing)
 add_library(${LIB_NAME}
+  include/okvis/timing/FrameTimings.hpp
   include/okvis/timing/NsecTimeUtilities.hpp
   include/okvis/timing/Timer.hpp
+  src/FrameTimings.cpp
   src/NsecTimeUtilities.cpp
   src/Timer.cpp
 )
@@ -16,11 +19,16 @@ target_include_directories(${LIB_NAME}
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
+  PRIVATE
+    ${GLOG_INCLUDE_DIRS}
 )
 target_link_libraries(${LIB_NAME}
-  Boost::boost
-  okvis::Time
-  okvis::Util
+  PUBLIC
+    Boost::boost
+    okvis::Time
+    okvis::Util
+  PRIVATE
+    ${GLOG_LIBRARIES}
 )
 target_compile_features(${LIB_NAME} PUBLIC cxx_std_${OKVIS_CXX_STANDARD})
 target_compile_options(${LIB_NAME}

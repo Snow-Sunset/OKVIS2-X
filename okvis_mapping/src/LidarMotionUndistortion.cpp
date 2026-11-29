@@ -12,13 +12,13 @@
 
 #include <okvis/LidarMotionUndistortion.hpp>
 #include <okvis/SubmappingUtils.hpp>
+#include <okvis/timing/FrameTimings.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 
 namespace okvis{
@@ -183,8 +183,17 @@ bool LidarMotionUndistortion::voxelDownsample(double voxel_grid_resolution) {
   if (!std::isfinite(voxel_grid_resolution) || voxel_grid_resolution <= 0.0) {
     throw std::invalid_argument("LiDAR candidate voxel resolution must be finite and positive");
   }
-  std::unordered_set<Voxel, VoxelHash> allocatedVoxels;
-  allocatedVoxels.reserve(lidarScanPostProcessed_.size());
+  if (lidarScanPostProcessed_.empty()) return false;
+  struct VoxelSlot {
+    int x, y, z;
+    bool occupied;
+  };
+  // At most half full. Keep the keys in one allocation instead of
+  // allocating a hash node for every voxel encountered in a scan.
+  size_t capacity = 2;
+  while (capacity / 2 < lidarScanPostProcessed_.size()) capacity *= 2;
+  std::vector<VoxelSlot> voxels(capacity);
+  const size_t mask = capacity - 1;
   size_t writeIndex = 0;
   for (const auto& point : lidarScanPostProcessed_) {
     // Compute in double before conversion: tiny resolutions, nonfinite points,
@@ -193,8 +202,17 @@ bool LidarMotionUndistortion::voxelDownsample(double voxel_grid_resolution) {
     if (!index.isFinite().all()
         || (index < double(std::numeric_limits<int>::min())).any()
         || (index > double(std::numeric_limits<int>::max())).any()) continue;
-    const Voxel voxel = index.cast<int>().matrix();
-    if (allocatedVoxels.insert(voxel).second) {
+    const int x = int(index.x()), y = int(index.y()), z = int(index.z());
+    const uint32_t hash = uint32_t(x) * 73856093U ^ uint32_t(y) * 19349663U
+        ^ uint32_t(z) * 83492791U;
+    size_t slot = (hash ^ (hash >> 16)) & mask;
+    while (voxels[slot].occupied) {
+      const auto& voxel = voxels[slot];
+      if (voxel.x == x && voxel.y == y && voxel.z == z) break;
+      slot = (slot + 1) & mask;
+    }
+    if (!voxels[slot].occupied) {
+      voxels[slot] = {x, y, z, true};
       lidarScanPostProcessed_[writeIndex++] = point;
     }
   }
@@ -226,7 +244,7 @@ void LidarMotionUndistortion::selectPlaneCandidates(size_t maxCandidates,
 size_t LidarMotionUndistortion::filterPlaneCandidates(PlaneMapPtr map,
     const kinematics::Transformation& T_WM, double sensorSigma,
     size_t initialCandidates, size_t maxCandidates, size_t minMatches,
-    double voxelResolution, PlaneFilterStatistics* statistics) {
+    double voxelResolution, PlaneFilterStatistics* statistics, timing::FrameTimings* frameTimings) {
   if (!std::isfinite(voxelResolution) || voxelResolution <= 0.0)
     throw std::invalid_argument("LiDAR candidate voxel resolution must be finite and positive");
   PlaneFilterStatistics stats;
@@ -235,16 +253,20 @@ size_t LidarMotionUndistortion::filterPlaneCandidates(PlaneMapPtr map,
     if (statistics) *statistics = stats;
     return 0;
   }
+  timing::FrameTimings disabledTimings(false);
+  auto& timings = frameTimings ? *frameTimings : disabledTimings;
   const size_t fullSize = lidarScanPostProcessed_.size();
   const size_t maximum = maxCandidates ? std::min(maxCandidates, fullSize) : fullSize;
   const size_t initial = initialCandidates ? std::min(initialCandidates, maximum) : maximum;
   if (maximum == fullSize && initial == fullSize) {
     // Unlimited budgets and small clouds need no priority computation or sort.
+    auto stage = timings.measure("lidar_query_planes_and_compact");
     stats.initial = stats.maximum = stats.queried = fullSize;
     const size_t matches = filterPlanes(map, T_WM, sensorSigma);
     if (statistics) *statistics = stats;
     return matches;
   }
+  auto preparationTiming = timings.measure("lidar_select_plane_candidates");
   auto candidates = spatialCandidates(lidarScanPostProcessed_, maxCandidates, voxelResolution);
   stats.maximum = candidates.size();
   stats.initial = initialCandidates ? std::min(initialCandidates, candidates.size())
@@ -256,6 +278,8 @@ size_t LidarMotionUndistortion::filterPlaneCandidates(PlaneMapPtr map,
   for (size_t i = 0; i < stats.initial; ++i) candidates[i].initial = true;
   std::sort(candidates.begin(), candidates.end(),
       [](const SpatialCandidate& a, const SpatialCandidate& b) { return a.index < b.index; });
+  preparationTiming.stop();
+  auto queryTiming = timings.measure("lidar_query_planes");
   const auto T_MS = T_WM.inverse() * T_WS_live_;
   const Eigen::Matrix3d rotation = T_MS.C();
   const Eigen::Vector3d translation = T_MS.r();
@@ -273,6 +297,8 @@ size_t LidarMotionUndistortion::filterPlaneCandidates(PlaneMapPtr map,
     // Previously the first pool was queried a second time after expanding it.
     for (auto& candidate : candidates) if (!candidate.initial) query(candidate);
   }
+  queryTiming.stop();
+  auto compactTiming = timings.measure("lidar_compact_plane_matches");
   size_t write = 0;
   for (const auto& candidate : candidates)
     if (candidate.matched) lidarScanPostProcessed_[write++] = lidarScanPostProcessed_[candidate.index];

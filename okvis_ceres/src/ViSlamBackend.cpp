@@ -22,6 +22,9 @@
 #include <iomanip>
 #include <algorithm>
 #include <filesystem>
+#include <cstdlib>
+#include <string_view>
+#include <unordered_set>
 
 #include <opencv2/imgproc/imgproc.hpp>
 #include <opencv2/imgcodecs/imgcodecs.hpp>
@@ -29,6 +32,7 @@
 #include <okvis/ViSlamBackend.hpp>
 #include <okvis/PseudoInverse.hpp>
 #include <okvis/Component.hpp>
+#include <okvis/timing/FrameTimings.hpp>
 #include <okvis/timing/Timer.hpp>
 
 /// \brief okvis Main namespace of this package.
@@ -352,6 +356,51 @@ bool ViSlamBackend::getLandmark(LandmarkId landmarkId, okvis::MapPoint2& mapPoin
   return realtimeGraph_.getLandmark(landmarkId, mapPoint);
 }
 
+bool ViSlamBackend::getLandmarkEstimate(LandmarkId id, LandmarkEstimate& estimate) const
+{
+  const auto it = realtimeGraph_.landmarks_.find(id);
+  if (it == realtimeGraph_.landmarks_.end()) return false;
+  const auto& landmark = it->second;
+  estimate = {landmark.hPoint->estimate(), landmark.observations.size(),
+              landmark.hPoint->initialized(), landmark.quality, landmark.classification};
+  return true;
+}
+
+void ViSlamBackend::getLandmarkMatchingData(std::vector<LandmarkForMatching>& landmarks,
+    std::vector<KeypointIdentifier>& observations) const
+{
+  landmarks.clear();
+  observations.clear();
+  landmarks.reserve(realtimeGraph_.landmarks_.size());
+  observations.reserve(realtimeGraph_.observations_.size());
+  for (const auto& [id, landmark] : realtimeGraph_.landmarks_) {
+    landmarks.push_back({id, {landmark.hPoint->estimate(), landmark.observations.size(),
+        landmark.hPoint->initialized(), landmark.quality, landmark.classification},
+        observations.size()});
+    for (const auto& observation : landmark.observations) observations.push_back(observation.first);
+  }
+}
+
+void ViSlamBackend::getLandmarkPositions(MapPointVector& landmarks, bool includeLatestState) const
+{
+  landmarks.clear();
+  landmarks.reserve(realtimeGraph_.landmarks_.size());
+  for (const auto& [id, landmark] : realtimeGraph_.landmarks_) {
+    const uint64_t stateId = includeLatestState && !landmark.observations.empty()
+        ? landmark.observations.rbegin()->first.frameId : 0;
+    landmarks.emplace_back(id.value(), landmark.hPoint->estimate(), landmark.quality, stateId);
+  }
+}
+
+void ViSlamBackend::getObservedKeypoints(StateId id, std::vector<KeypointIdentifier>& keypoints) const
+{
+  keypoints.clear();
+  const auto state = realtimeGraph_.states_.find(id);
+  if (state == realtimeGraph_.states_.end()) return;
+  keypoints.reserve(state->second.observations.size());
+  for (const auto& observation : state->second.observations) keypoints.push_back(observation.first);
+}
+
 
 size_t ViSlamBackend::getLandmarks(MapPoints & landmarks) const
 {
@@ -608,7 +657,7 @@ int ViSlamBackend::expandKeyframe(StateId keyframe)
   return ctr;
 }
 
-void ViSlamBackend::eliminateImuFrames(size_t numImuFrames, std::set<StateId> & /*affectedFrames*/)
+void ViSlamBackend::eliminateImuFrames(size_t numImuFrames, timing::FrameTimings& timings)
 {
   std::set<StateId> imuFrames = imuFrames_; // copy so we can later delete
   for(auto id : imuFrames) {
@@ -625,10 +674,14 @@ void ViSlamBackend::eliminateImuFrames(size_t numImuFrames, std::set<StateId> & 
       }
       auxiliaryStates_.at(id).isImuFrame = false;
     } else {
+      auto overlapTiming = timings.measure("imu_select_reference");
       StateId refId = mostOverlappedStateId(id, false);
+      overlapTiming.stop();
+      auto realtimeTiming = timings.measure("imu_update_realtime_graph");
       auto observations = realtimeGraph_.states_.at(id).observations;
       realtimeGraph_.removeAllObservations(id);
       realtimeGraph_.eliminateStateByImuMerge(id, refId);
+      realtimeTiming.stop();
 
       // also remove from loop closure frames
       if(loopClosureFrames_.count(id)) {
@@ -642,6 +695,7 @@ void ViSlamBackend::eliminateImuFrames(size_t numImuFrames, std::set<StateId> & 
         }
         eliminateStates_[id] = refId;
       } else {
+        auto timing = timings.measure("imu_update_full_graph");
         fullGraph_.removeAllObservations(id); /// \todo make more efficient (copy over)
         fullGraph_.eliminateStateByImuMerge(id, refId); /// \todo make more efficient (copy over)
       }
@@ -656,9 +710,12 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
                                   size_t numLoopClosureFrames,
                                   size_t numImuFrames,
                                   std::set<StateId> &affectedFrames,
-                                  bool expand)
+                                  bool expand, timing::FrameTimings* frameTimings)
 {
+  timing::FrameTimings disabledTimings(false);
+  auto& timings = frameTimings ? *frameTimings : disabledTimings;
   // check/handle lost
+  auto trackingTiming = timings.measure("check_tracking_quality");
   TimerSwitchable t1("7.1 check/handle lost");
   if(imuFrames_.size()>1 && !keyFrames_.empty()) {
     auto iter = auxiliaryStates_.rbegin();
@@ -673,11 +730,14 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
     }
   }
   t1.stop();
+  trackingTiming.stop();
 
   // first eliminate the IMU frames that are too much and that are not keyframes
+  auto imuTiming = timings.measure("eliminate_imu_frames");
   TimerSwitchable t2("7.2 eliminate IMU frames");
-  eliminateImuFrames(numImuFrames, affectedFrames);
+  eliminateImuFrames(numImuFrames, timings);
   t2.stop();
+  imuTiming.stop();
 
   // now tackle keyframes, if necessary
   StateId currentKeyframeId = currentKeyframeStateId();
@@ -691,6 +751,7 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
   bool keyFrameEliminated = false;
   int ctrPg = 0;
   if(keyFrames_.size() > numKeyframes) {
+    auto stage = timings.measure("convert_keyframes_to_pose_graph");
     TimerSwitchable t3("7.3 convert to posegraph");
     while(keyFrames_.size() > numKeyframes) {
       // find keyframe with least common observations with current frame or current keyframe
@@ -769,6 +830,7 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
   // freeze old states
   TimerSwitchable t4("7.4 freezing");
   if(keyFrameEliminated) {
+    auto stage = timings.measure("freeze_old_states");
     auto iter = auxiliaryStates_.rbegin();
     StateId oldestKeyFrameId;
     for (size_t p = 0; p<(numKeyframes+numImuFrames) && iter!=auxiliaryStates_.rend(); ++p) {
@@ -815,6 +877,7 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
   // now tackle loop closure frames
   int ctrLc = 0;
   if(loopClosureFrames_.size() > 0) {
+    auto stage = timings.measure("convert_loop_frames_to_pose_graph");
     TimerSwitchable t5("7.5 convert to posegraph loop-closure frames");
     do {
 
@@ -889,6 +952,7 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
   /// \todo the following would need re-optimisation of landmarks...
   // expand frontier, if necessary
   if(expand && ctrLc<3 && ctrPg<3) {
+    auto stage = timings.measure("expand_pose_graph_frontier");
     TimerSwitchable t6("7.6 expand");
     currentKeyframeId = currentKeyframeStateId();
     if(currentKeyframeId.isInitialised()) {
@@ -905,14 +969,18 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
     t6.stop();
   }
 
+  auto trimTiming = timings.measure("trim_frame_cache");
   trimFramePayloadCache();
   return true;
 }
 
 void ViSlamBackend::optimiseRealtimeGraph(
   int numIter, std::vector<StateId> & updatedStates, int numThreads, bool verbose,
-  bool onlyNewestState, bool isInitialised)
+  bool onlyNewestState, bool isInitialised, timing::FrameTimings* frameTimings)
 {
+  timing::FrameTimings disabledTimings(false);
+  auto& timings = frameTimings ? *frameTimings : disabledTimings;
+  auto setupTiming = timings.measure("prepare_ceres_problem");
 
   //OKVIS_ASSERT_TRUE(Exception, areLandmarksInFrontOfCameras(), "before optimisation")
 
@@ -1011,7 +1079,34 @@ void ViSlamBackend::optimiseRealtimeGraph(
       realtimeGraph_.options_.linear_solver_ordering.reset();
     }
   }
+  static const bool cudaRequestedByEnvironment = [] {
+    const char* setting = std::getenv("OKVIS_CERES_CUDA");
+    return setting && std::string_view(setting) == "1";
+  }();
+  auto& options = realtimeGraph_.options_;
+#ifdef OKVIS_CERES_SKIP_FIXED_RESIDUAL_EVALUATION
+  // The realtime solve only uses variable residuals. A verbose report still
+  // includes the fixed offset, as do solves of the separate full graph.
+  options.evaluate_fixed_residuals = verbose || options.check_gradients;
+#endif
+  const auto cpuLibrary = options.dense_linear_algebra_library_type;
+  bool cudaSolve = realtimeCudaRequested_.value_or(cudaRequestedByEnvironment) && !realtimeCudaFailed_
+      && options.linear_solver_type == ::ceres::DENSE_SCHUR;
+  if (cudaSolve && !::ceres::IsDenseLinearAlgebraLibraryTypeAvailable(::ceres::CUDA)) {
+    LOG(WARNING) << "Ceres CUDA is unavailable in this build. Using the CPU solver.";
+    realtimeCudaFailed_ = true;
+    cudaSolve = false;
+  }
+  if (cudaSolve) options.dense_linear_algebra_library_type = ::ceres::CUDA;
+  setupTiming.stop();
   realtimeGraph_.optimise(numIter, numThreads, verbose);
+  options.dense_linear_algebra_library_type = cpuLibrary;
+  if (cudaSolve && realtimeGraph_.summary_.termination_type == ::ceres::FAILURE) {
+    LOG(WARNING) << "Ceres CUDA solve failed. Using the CPU solver. "
+                 << realtimeGraph_.summary_.message;
+    realtimeCudaFailed_ = true;
+    realtimeGraph_.optimise(numIter, numThreads, verbose);
+  }
   if (!onlyNewestState) {
     const auto& s = realtimeGraph_.summary_;
     const double totalMs = s.total_time_in_seconds * 1000.0;
@@ -1021,16 +1116,29 @@ void ViSlamBackend::optimiseRealtimeGraph(
     const double linMs = s.linear_solver_time_in_seconds * 1000.0;
     const double postMs = s.postprocessor_time_in_seconds * 1000.0;
     const double minOverheadMs = std::max(0.0, totalMs - prepMs - resMs - jacMs - linMs - postMs);
+    if (timings.enabled()) {
+      timings.record("ceres_total", totalMs);
+      timings.record("ceres_preprocessor", prepMs);
+      timings.record("ceres_residual_evaluation", resMs);
+      timings.record("ceres_jacobian_evaluation", jacMs);
+      timings.record("ceres_linear_solver", linMs);
+      timings.record("ceres_postprocessor", postMs);
+      timings.record("ceres_other_minimizer", minOverheadMs);
+    }
     LOG_EVERY_N(INFO, 50)
         << "Realtime Ceres: total=" << totalMs << "ms"
         << " (prep=" << prepMs << "ms, lin=" << linMs << "ms"
         << ", jac=" << jacMs << "ms, res=" << resMs << "ms"
         << ", min_other=" << minOverheadMs << "ms)"
         << " | steps=" << s.num_successful_steps << "/" << s.num_unsuccessful_steps
+        << " dense=" << ::ceres::DenseLinearAlgebraLibraryTypeToString(s.dense_linear_algebra_library_type)
         << " | res_blocks=" << s.num_residual_blocks_reduced
-        << " eff_params=" << s.num_effective_parameters_reduced;
+        << " eff_params=" << s.num_effective_parameters_reduced
+        << " total_res_blocks=" << s.num_residual_blocks
+        << " fixed_res_blocks=" << s.num_residual_blocks - s.num_residual_blocks_reduced;
   }
 
+  auto updateTiming = timings.measure("apply_realtime_optimisation_results");
   // unfreeze if necessary
   if(onlyNewestState) {
     // unfreeze extrinsics
@@ -1525,10 +1633,13 @@ bool ViSlamBackend::getObservedIds(StateId id, std::set<StateId> &observedIds) c
 
   // insert currently co-visible
   if (keyFrames_.count(id) || imuFrames_.count(id) || loopClosureFrames_.count(id)) {
-    std::set<LandmarkId> landmarks;
+    std::vector<LandmarkId> landmarks;
+    landmarks.reserve(state.observations.size());
     for (const auto &obs : state.observations) {
-      landmarks.insert(obs.second.landmarkId);
+      landmarks.push_back(obs.second.landmarkId);
     }
+    std::sort(landmarks.begin(), landmarks.end());
+    landmarks.erase(std::unique(landmarks.begin(), landmarks.end()), landmarks.end());
     for (const auto &lmId : landmarks) {
       for (const auto &obs : realtimeGraph_.landmarks_.at(lmId).observations) {
         observedIds.insert(StateId(obs.first.frameId));
@@ -2946,8 +3057,7 @@ StateId ViSlamBackend::mostOverlappedStateId(StateId frame, bool considerLoopClo
     for(const auto & id : currentLoopClosureFrames_)
       allFrames.erase(id);
   }
-  StateId returnId;
-  double overlap = 0.0;
+  std::vector<MultiFramePtr> candidates;
   for(auto id : allFrames) {
     if(id==frame) {
       continue;
@@ -2955,10 +3065,17 @@ StateId ViSlamBackend::mostOverlappedStateId(StateId frame, bool considerLoopClo
     if(!realtimeGraph_.states_.at(id).isKeyframe) {
       continue;
     }
-    double thisOverlap = overlapFraction(multiFrames_.at(id), multiFrames_.at(frame));
-    if(thisOverlap >= overlap) {
-      returnId = id;
-      overlap = thisOverlap;
+    candidates.push_back(multiFrames_.at(id));
+  }
+  StateId returnId;
+  double overlap = 0.0;
+  if (!candidates.empty()) {
+    const auto scores = overlapFractions(multiFrames_.at(frame), candidates);
+    for (size_t i = 0; i < scores.size(); ++i) {
+      if (scores[i] >= overlap) {
+        overlap = scores[i];
+        returnId = StateId(candidates[i]->id());
+      }
     }
   }
   if(returnId==frame) {
@@ -3063,92 +3180,84 @@ void ViSlamBackend::clear()
   lastFreeze_ = StateId(); // Store up to where the realtimeGraph_ states were fixed.
 }
 
+namespace {
+struct FrameCoverage {
+  struct Camera {
+    cv::Size size;
+    int radius = 0;
+    std::vector<std::pair<cv::Point, uint64_t>> boundPoints;
+  };
+
+  FrameCoverage(const MultiFrame& frame, double radiusFraction)
+      : cameras(frame.numFrames()) {
+    landmarks.reserve(frame.numKeypoints());
+    for (size_t im = 0; im < cameras.size(); ++im) {
+      auto& camera = cameras[im];
+      const cv::Size size = frame.imageSize(im);
+      camera.size = cv::Size(size.width / 10, size.height / 10);
+      if (camera.size.empty()) continue;
+      camera.radius = int(double(std::min(camera.size.height, camera.size.width)) * radiusFraction);
+      cv::Mat detections = cv::Mat::zeros(camera.size, CV_8UC1);
+      camera.boundPoints.reserve(frame.numKeypoints(im));
+      for (size_t k = 0; k < frame.numKeypoints(im); ++k) {
+        cv::KeyPoint keypoint;
+        frame.getCvKeypoint(im, k, keypoint);
+        const cv::Point center = keypoint.pt * 0.1;
+        cv::circle(detections, center, camera.radius, cv::Scalar(255), cv::FILLED);
+        const uint64_t landmark = frame.landmarkId(im, k);
+        if (landmark) {
+          landmarks.insert(landmark);
+          camera.boundPoints.emplace_back(center, landmark);
+        }
+      }
+      detectionPixels += cv::countNonZero(detections);
+    }
+  }
+
+  double fractionMatching(const std::unordered_set<uint64_t>& otherLandmarks) const {
+    if (detectionPixels == 0) return 0.0;
+    int pixels = 0;
+    for (const auto& camera : cameras) {
+      cv::Mat matched;
+      for (const auto& [center, landmark] : camera.boundPoints) {
+        if (!otherLandmarks.count(landmark)) continue;
+        if (matched.empty()) matched = cv::Mat::zeros(camera.size, CV_8UC1);
+        cv::circle(matched, center, camera.radius, cv::Scalar(255), cv::FILLED);
+      }
+      if (!matched.empty()) pixels += cv::countNonZero(matched);
+    }
+    // Every matched circle is also in the detection mask, so it is a subset of that mask.
+    return double(pixels) / detectionPixels;
+  }
+
+  std::vector<Camera> cameras;
+  std::unordered_set<uint64_t> landmarks;
+  int detectionPixels = 0;
+};
+}  // namespace
+
 double ViSlamBackend::overlapFraction(const MultiFramePtr frameA,
                                       const MultiFramePtr frameB) const {
-
   OKVIS_ASSERT_TRUE(Exception, frameA->numFrames() == frameB->numFrames(),
-                    "must be same number of frames")
-  const size_t numFrames = frameA->numFrames();
-  const MultiFramePtr frames[2] = {frameA, frameB};
+                    "must be same number of frames");
+  const FrameCoverage a(*frameA, kptradius_), b(*frameB, kptradius_);
+  return std::min(a.fractionMatching(b.landmarks), b.fractionMatching(a.landmarks));
+}
 
-  std::set<LandmarkId> landmarks[2];
-  std::vector<cv::Mat> detectionsImg[2];
-  detectionsImg[0].resize(numFrames);
-  detectionsImg[1].resize(numFrames);
-  std::vector<cv::Mat> matchesImg[2];
-  matchesImg[0].resize(numFrames);
-  matchesImg[1].resize(numFrames);
-
-  // paint detection images and remember matched points
-  for(size_t f=0; f<2; ++f) {
-    for (size_t im = 0; im < frames[f]->numFrames(); ++im) {
-      if(frames[f]->imageSize(im).empty()) continue;
-      const int rows = frames[f]->imageSize(im).height/10;
-      const int cols = frames[f]->imageSize(im).width/10;
-      const double radius = double(std::min(rows,cols))*kptradius_;
-      detectionsImg[f].at(im) = cv::Mat::zeros(rows, cols, CV_8UC1);
-      matchesImg[f].at(im) = cv::Mat::zeros(rows, cols, CV_8UC1);
-      const size_t num = frames[f]->numKeypoints(im);
-      cv::KeyPoint keypoint;
-      for (size_t k = 0; k < num; ++k) {
-        frames[f]->getCvKeypoint(im, k, keypoint);
-        cv::circle(detectionsImg[f].at(im), keypoint.pt*0.1, int(radius), cv::Scalar(255),
-                   cv::FILLED);
-        uint64_t lmId = frames[f]->landmarkId(im, k);
-        if (lmId != 0) {
-          landmarks[f].insert(LandmarkId(lmId));
-        }
-      }
-    }
+std::vector<double> ViSlamBackend::overlapFractions(
+    const MultiFramePtr& frame, const std::vector<MultiFramePtr>& candidates) const {
+  std::vector<double> scores;
+  scores.reserve(candidates.size());
+  if (candidates.empty()) return scores;
+  const FrameCoverage reference(*frame, kptradius_);
+  for (const auto& candidate : candidates) {
+    OKVIS_ASSERT_TRUE(Exception, frame->numFrames() == candidate->numFrames(),
+                      "must be same number of frames");
+    const FrameCoverage coverage(*candidate, kptradius_);
+    scores.push_back(std::min(reference.fractionMatching(coverage.landmarks),
+                              coverage.fractionMatching(reference.landmarks)));
   }
-
-  // find matches
-  std::set<LandmarkId> matches;
-  std::set_intersection(
-      landmarks[0].begin(), landmarks[0].end(),landmarks[1].begin(),
-      landmarks[1].end(), std::inserter(matches,matches.begin()));
-
-  // without matches there will be no overlap
-  if(matches.size() == 0) {
-    return 0.0;
-  }
-
-  // draw match images
-  for(size_t f=0; f<2; ++f) {
-    for (size_t im = 0; im < frames[f]->numFrames(); ++im) {
-      if(frames[f]->imageSize(im).empty()) continue;
-      cv::KeyPoint keypoint;
-      const size_t num = frames[f]->numKeypoints(im);
-      const int rows = frames[f]->imageSize(im).height/10;
-      const int cols = frames[f]->imageSize(im).width/10;
-      const double radius = double(std::min(rows,cols))*kptradius_;
-      for (size_t k = 0; k < num; ++k) {
-        frames[f]->getCvKeypoint(im, k, keypoint);
-        if (matches.count(LandmarkId(frames[f]->landmarkId(im, k)))) {
-          cv::circle(matchesImg[f].at(im), keypoint.pt*0.1, int(radius), cv::Scalar(255),
-                     cv::FILLED);
-        }
-      }
-    }
-  }
-
-  // IoU
-  double overlap[2];
-  for(size_t f=0; f<2; ++f) {
-    int intersectionCount = 0;
-    int unionCount = 0;
-    for (size_t im = 0; im < frames[f]->numFrames(); ++im) {
-      if(frames[f]->imageSize(im).empty()) continue;
-      cv::Mat intersectionMask, unionMask;
-      cv::bitwise_and(matchesImg[f].at(im), detectionsImg[f].at(im), intersectionMask);
-      cv::bitwise_or(matchesImg[f].at(im), detectionsImg[f].at(im), unionMask);
-      intersectionCount += cv::countNonZero(intersectionMask);
-      unionCount += cv::countNonZero(unionMask);
-    }
-    overlap[f] = double(intersectionCount)/double(unionCount);
-  }
-
-  return std::min(overlap[0], overlap[1]);
+  return scores;
 }
 
 void ViSlamBackend::writeLidarDebugStatisticsCsv(const std::string& csvFilePrefix)

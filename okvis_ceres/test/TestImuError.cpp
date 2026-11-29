@@ -45,6 +45,33 @@
 #include <okvis/FrameTypedefs.hpp>
 #include <okvis/assert_macros.hpp>
 
+TEST(okvisTestSuite, ImuPropagationUsesOnlyBracketingSamples) {
+  okvis::ImuParameters params{};
+  params.g = 9.81;
+  params.a_max = 100.0;
+  params.g_max = 10.0;
+  const Eigen::Vector3d gravity(0, 0, params.g);
+  okvis::ImuMeasurementDeque measurements;
+  measurements.emplace_back(okvis::Time(1, 0),
+      okvis::ImuSensorReadings(Eigen::Vector3d::Zero(), gravity));
+  measurements.emplace_back(okvis::Time(2, 0),
+      okvis::ImuSensorReadings(Eigen::Vector3d(0, 0, 2), gravity));
+
+  const auto checkInterval = [&](const okvis::Time& start, const okvis::Time& end,
+                                 double expectedAngle, double expectedDistance) {
+    auto pose = okvis::kinematics::Transformation::Identity();
+    okvis::SpeedAndBias speedAndBias = okvis::SpeedAndBias::Zero();
+    speedAndBias[0] = 1.0;
+    ASSERT_EQ(okvis::ceres::ImuError::propagation(
+        measurements, params, pose, speedAndBias, start, end), 1);
+    EXPECT_NEAR(pose.q().z(), std::sin(expectedAngle / 2.0), 1.e-12);
+    EXPECT_NEAR(pose.r().x(), expectedDistance, 1.e-12);
+    EXPECT_NEAR(pose.r().z(), 0.0, 1.e-12);
+  };
+  checkInterval(okvis::Time(1, 0), okvis::Time(2, 0), 1.0, 1.0);
+  checkInterval(okvis::Time(1, 250000000), okvis::Time(1, 750000000), 0.5, 0.5);
+}
+
 double sinc_test(double x){
 	if(fabs(x)>1e-10) {
 		return sin(x)/x;
