@@ -98,7 +98,7 @@ void ThreadedSlam::init()
   frontend_.configureTemporalTracking(parameters_.frontend, parameters_.enable_cuda);
   if (parameters_.enable_cuda.has_value()) {
     LOG(INFO) << "Configuration enable_cuda=" << (*parameters_.enable_cuda ? "true" : "false")
-              << " (HFNet CUDA postprocessing, realtime Ceres CUDA and frame timing)";
+              << " (HFNet CUDA postprocessing, realtime Ceres CUDA, LiDAR CUDA preprocessing and frame timing)";
   }
 
   if (parameters_.estimator.memory_bounded) {

@@ -20,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <optional>
 #include <okvis/ThreadedSlam.hpp>
 #include <okvis/VoxelGridFilter.hpp>
 #include <okvis/SubmappingUtils.hpp>
@@ -29,6 +30,8 @@
 
 
 namespace okvis {
+
+class LidarSubmapCuda;
 
   // Some convenient typedefs
   typedef se::Image<float> DepthFrame;
@@ -411,7 +414,7 @@ namespace okvis {
         void processSupereightFrames();
 
         /// Process one prepared packet, on the mapping thread or synchronously.
-        void processSupereightFrame(SupereightFrames& frame);
+        void processSupereightFrame(SupereightFrames& frame, LidarSubmapCuda* lidarCuda);
 
         bool planeOnlyMapping() const { return bool(viParameters_.lidar) && submapConfig_.lidarPlaneOnly; }
         bool meshEnabled() const { return !planeOnlyMapping() && submapConfig_.write_mesh_output; }
@@ -798,8 +801,9 @@ namespace okvis {
         /**
          * @brief Update SubmapAlignBlock_ from incoming lidar measurements.
         */
-        void updateLidarAlignBlock(RayVector& vecRayMeasurements,
-                                   const kinematics::Transformation& T_WK);
+        std::optional<Eigen::Vector3d> updateLidarAlignBlock(
+            RayVector& rays, const kinematics::Transformation& T_WK, bool retainRays,
+            PlaneMap::Points& endpoints, LidarSubmapCuda* lidarCuda);
         
         SupereightMapType::Config mapConfig_;       ///< Supereight Map config
         SupereightMapType::DataConfigType dataConfig_; ///< Supereight Data config

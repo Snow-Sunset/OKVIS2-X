@@ -70,6 +70,17 @@ if(USE_COLIDMAP)
   target_compile_definitions(${LIB_NAME} PUBLIC OKVIS_COLIDMAP)
 endif()
 
+if(USE_LIDAR_CUDA)
+  add_library(okvis_lidar_submap_cuda OBJECT src/LidarSubmapCuda.cu)
+  set_target_properties(okvis_lidar_submap_cuda PROPERTIES
+    CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES POSITION_INDEPENDENT_CODE YES)
+  target_compile_options(okvis_lidar_submap_cuda PRIVATE --fmad=false)
+  target_link_libraries(okvis_lidar_submap_cuda PRIVATE CUDA::cudart)
+  target_sources(${LIB_NAME} PRIVATE $<TARGET_OBJECTS:okvis_lidar_submap_cuda>)
+  target_compile_definitions(${LIB_NAME} PRIVATE OKVIS_USE_LIDAR_CUDA)
+  target_link_libraries(${LIB_NAME} CUDA::cudart)
+endif()
+
 if(HAVE_LIBREALSENSE)
   find_package(realsense2 REQUIRED)
   target_sources(${LIB_NAME}
@@ -92,6 +103,14 @@ install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/include/okvis DESTINATION ${CMAKE_
 
 if(BUILD_TESTS OR BUILD_POINT_TO_PLANE_TESTS)
   find_package(Threads REQUIRED)
+  if(USE_LIDAR_CUDA)
+    add_executable(okvis_lidar_submap_cuda_test test/TestLidarSubmapCuda.cpp
+      $<TARGET_OBJECTS:okvis_lidar_submap_cuda>)
+    target_include_directories(okvis_lidar_submap_cuda_test PRIVATE src)
+    target_link_libraries(okvis_lidar_submap_cuda_test PRIVATE CUDA::cudart Eigen3::Eigen)
+    add_test(NAME okvis_lidar_submap_cuda COMMAND okvis_lidar_submap_cuda_test)
+    set_tests_properties(okvis_lidar_submap_cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
+  endif()
   add_executable(okvis_feature_track_visualization_test test/TestFeatureTrackVisualization.cpp)
   target_link_libraries(okvis_feature_track_visualization_test PRIVATE okvis::MultisensorProcessing)
   add_test(NAME okvis_feature_track_visualization COMMAND okvis_feature_track_visualization_test)

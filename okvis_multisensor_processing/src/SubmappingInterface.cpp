@@ -12,9 +12,15 @@
 
 #include <okvis/SubmappingInterface.hpp>
 #include <okvis/DepthUtils.hpp>
+#ifdef OKVIS_USE_LIDAR_CUDA
+#include "LidarSubmapCuda.hpp"
+#endif
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include "se/common/point_cloud_io.hpp"
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include <opencv2/highgui.hpp>
@@ -1123,6 +1129,16 @@ namespace okvis {
 
     void SubmappingInterface::processSupereightFrames() {
       SupereightFrames frame;
+      LidarSubmapCuda* lidarCuda = nullptr;
+      const char* setting = std::getenv("OKVIS_LIDAR_CUDA");
+      const bool cudaRequested = lidarSensors_
+          && viParameters_.enable_cuda.value_or(setting && std::string_view(setting) == "1");
+#ifdef OKVIS_USE_LIDAR_CUDA
+      std::optional<LidarSubmapCuda> cudaWorkspace;
+      if (cudaRequested) lidarCuda = &cudaWorkspace.emplace();
+#else
+      if (cudaRequested) LOG(WARNING) << "LiDAR CUDA preprocessing is unavailable in this build";
+#endif
       while (!isFinished() && supereightFrames_.WaitForData()) {
         bool available = false;
         {
@@ -1132,11 +1148,12 @@ namespace okvis {
           available = supereightFrames_.PopNonBlocking(&frame);
           if (available) isProcessingSeFrame_ = true;
         }
-        if (available) processSupereightFrame(frame);
+        if (available) processSupereightFrame(frame, lidarCuda);
       }
     }
 
-    void SubmappingInterface::processSupereightFrame(SupereightFrames& supereightFrame) {
+    void SubmappingInterface::processSupereightFrame(
+        SupereightFrames& supereightFrame, LidarSubmapCuda* lidarCuda) {
     std::lock_guard mappingLock(mappingDataMutex_);
     if (visualizeSubmaps_) {
       drawSubmaps();
@@ -1224,42 +1241,24 @@ namespace okvis {
       // Here prevKeyframeId_ will always be the current active submap
       okvis::kinematics::Transformation T_WK(seSubmapLookup_[prevKeyframeId_].T_WK.matrix().cast<double>());
       TimerSwitchable prepareInput("9.2.0 LiDAR input preparation");
-      updateLidarAlignBlock(supereightFrame.vecRayMeasurements, T_WK);
+      PlaneMap::Points endpoints;
+      const auto localSensor = updateLidarAlignBlock(supereightFrame.vecRayMeasurements, T_WK,
+          bool(integrator || integrationPublishCallback_), endpoints, lidarCuda);
       prepareInput.stop();
-      if (submapConfig_.usePointToPlaneFactors || pointCloudMap_) {
-        PlaneMap::Points endpoints;
-        endpoints.reserve(supereightFrame.vecRayMeasurements.size());
-        for (const auto& ray : supereightFrame.vecRayMeasurements) {
-          const double range = ray.second.norm();
-          if (!std::isfinite(range) || range < lidarSensors_->second.near_plane
-              || range > lidarSensors_->second.far_plane) continue;
-          endpoints.push_back((ray.first * ray.second).cast<double>());
+      if (submapConfig_.usePointToPlaneFactors) {
+        TimerSwitchable planeUpdate("9.2.2 LiDAR plane map update");
+        auto& map = planeMaps_.at(prevKeyframeId_);
+        if (localSensor) map->setWindow(*localSensor, submapConfig_.planeWindowHalfExtent);
+        map->addPoints(endpoints);
+      }
+      if (pointCloudMap_) {
+        TimerSwitchable cloudUpdate("9.2.3 LiDAR local point cloud update");
+        std::lock_guard lock(pointCloudMapMutex_);
+        if (!submapConfig_.pointCloudPersistentChunks && localSensor) {
+          const Eigen::Vector3d worldSensor = (T_WK.T() * localSensor->homogeneous()).head<3>();
+          pointCloudMap_->setLocalWindow(worldSensor, submapConfig_.pointCloudWindowHalfExtent);
         }
-        if (submapConfig_.usePointToPlaneFactors) {
-          auto& map = planeMaps_.at(prevKeyframeId_);
-          if (!supereightFrame.vecRayMeasurements.empty()) {
-            map->setWindow(supereightFrame.vecRayMeasurements.back().first.translation().cast<double>(),
-                           submapConfig_.planeWindowHalfExtent);
-          }
-          map->addPoints(endpoints);
-        }
-        if (pointCloudMap_) {
-          std::lock_guard lock(pointCloudMapMutex_);
-          if (!submapConfig_.pointCloudPersistentChunks
-              && !supereightFrame.vecRayMeasurements.empty()) {
-            // vecRayMeasurements contains T_KL after updateLidarAlignBlock;
-            // convert the latest LiDAR origin back to world coordinates before
-            // applying the world-frame local map window.
-            const Eigen::Vector3d localSensor =
-                supereightFrame.vecRayMeasurements.back().first.translation().cast<double>();
-            const Eigen::Vector3d worldSensor =
-                (T_WK.T() * localSensor.homogeneous()).head<3>();
-            pointCloudMap_->setLocalWindow(
-                worldSensor,
-                submapConfig_.pointCloudWindowHalfExtent);
-          }
-          pointCloudMap_->addPoints(prevKeyframeId_, Eigen::Isometry3d(T_WK.T()), endpoints);
-        }
+        pointCloudMap_->addPoints(prevKeyframeId_, Eigen::Isometry3d(T_WK.T()), endpoints);
       }
       // Now we transform the measurements into the map frame for integration
       if(integrationPublishCallback_) integrationPublishCallback_(supereightFrame.vecRayMeasurements);
@@ -2705,51 +2704,80 @@ namespace okvis {
   }
 
 
-  void SubmappingInterface::updateLidarAlignBlock(RayVector& vecRayMeasurements,
-                                                  const kinematics::Transformation& T_WK) {
-    // Measurements in SE Frame are pairs of T_WL (lidar in world frame), r_L (ray in lidar frame)
-    // for integration as well as for map-to-map factors, points have to be relative to the submap frame
-    std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> onlyRays;
-    if(submapConfig_.useMap2MapFactors) {
-      onlyRays.reserve(vecRayMeasurements.size());
-    }
-
-
-    std::unordered_set<Voxel, VoxelHash> allocatedVoxels; // ToDo: Aligned Allocator needed here?
-    allocatedVoxels.reserve(vecRayMeasurements.size());
-    size_t write_idx=0;
-    Eigen::Isometry3f T_KW(T_WK.inverse().T().cast<float>());
-    Eigen::Isometry3f T_KL;
-    Eigen::Vector3f point_K;
-
+  std::optional<Eigen::Vector3d> SubmappingInterface::updateLidarAlignBlock(
+      RayVector& rays, const kinematics::Transformation& T_WK, bool retainRays,
+      PlaneMap::Points& endpoints, LidarSubmapCuda* lidarCuda) {
+    const Eigen::Isometry3f T_KW(T_WK.inverse().T().cast<float>());
+    const auto& lidar = lidarSensors_->second;
     const float sampleResolution = planeOnlyMapping() ? submapConfig_.voxelGridResolution : mapConfig_.res / 2.0f;
-    for(const auto &rayMeasurement : vecRayMeasurements){
-      const double range = rayMeasurement.second.norm();
-      if (!std::isfinite(range) || range < lidarSensors_->second.near_plane
-          || range > lidarSensors_->second.far_plane) continue;
-      // This seems to assume a world-aligned (0-based) voxel grid
-      T_KL = T_KW * rayMeasurement.first;
-      point_K = T_KL * rayMeasurement.second;
-      if (!point_K.allFinite()) continue;
-
-      const auto voxel = Voxel((point_K / sampleResolution).array().floor().cast<int>());
-      if(allocatedVoxels.insert(voxel).second){
-        vecRayMeasurements[write_idx++] = std::pair<Eigen::Isometry3f, Eigen::Vector3f>(T_KL, rayMeasurement.second);
-        if(submapConfig_.useMap2MapFactors){
-          onlyRays.push_back(point_K.cast<double>());
+    const bool gatherEndpoints = submapConfig_.usePointToPlaneFactors
+        || submapConfig_.useMap2MapFactors || pointCloudMap_;
+    std::optional<Eigen::Vector3d> localSensor;
+    size_t retainedRays = 0;
+    bool processedOnCuda = false;
+#ifdef OKVIS_USE_LIDAR_CUDA
+    // Small batches don't amortize packing, transfers and sort launches.
+    if (lidarCuda && rays.size() >= 2048) {
+      auto* input = lidarCuda->prepare(rays.size());
+      if (input) {
+        for (size_t i = 0; i < rays.size(); ++i) {
+          std::memcpy(input[i].worldFromLidar, rays[i].first.matrix().data(),
+                      sizeof(input[i].worldFromLidar));
+          std::memcpy(input[i].point, rays[i].second.data(), sizeof(input[i].point));
+        }
+        LidarSubmapCuda::Batch batch;
+        processedOnCuda = lidarCuda->run(int(rays.size()), T_KW.matrix().data(),
+            sampleResolution, lidar.near_plane, lidar.far_plane, batch);
+        if (processedOnCuda && batch.size > 0) {
+          const auto& lastRay = rays[batch.endpoints[batch.size - 1].rayIndex];
+          const Eigen::Isometry3f lastPose = T_KW * lastRay.first;
+          localSensor = lastPose.translation().cast<double>();
+          if (gatherEndpoints) endpoints.reserve(batch.size);
+          for (int i = 0; i < batch.size; ++i) {
+            const auto& selected = batch.endpoints[i];
+            if (gatherEndpoints) {
+              endpoints.emplace_back(Eigen::Map<const Eigen::Vector3f>(selected.point).cast<double>());
+            }
+            if (retainRays) {
+              const auto& ray = rays[selected.rayIndex];
+              rays[retainedRays++] = {T_KW * ray.first, ray.second};
+            }
+          }
         }
       }
-    } 
+      if (processedOnCuda) {
+        LOG_FIRST_N(INFO, 1) << "CUDA LiDAR submap preprocessing enabled";
+      } else {
+        LOG_FIRST_N(WARNING, 1) << "CUDA LiDAR submap preprocessing failed; processing the batch on CPU";
+      }
+    }
+#else
+    (void)lidarCuda;
+#endif
+    if (!processedOnCuda) {
+      if (gatherEndpoints) endpoints.reserve(rays.size());
+      std::unordered_set<Voxel, VoxelHash> allocatedVoxels;
+      allocatedVoxels.reserve(rays.size());
+      for (const auto& ray : rays) {
+        const double range = ray.second.norm();
+        if (!std::isfinite(range) || range < lidar.near_plane || range > lidar.far_plane) continue;
+        const Eigen::Isometry3f T_KL = T_KW * ray.first;
+        const Eigen::Vector3f point = T_KL * ray.second;
+        if (!point.allFinite()) continue;
+        const auto voxel = Voxel((point / sampleResolution).array().floor().cast<int>());
+        if (!allocatedVoxels.insert(voxel).second) continue;
+        localSensor = T_KL.translation().cast<double>();
+        if (gatherEndpoints) endpoints.emplace_back(point.cast<double>());
+        if (retainRays) rays[retainedRays++] = {T_KL, ray.second};
+      }
+    }
+    rays.resize(retainedRays);
 
-    vecRayMeasurements.resize(write_idx);
-
-    // If points used for submap alignment add them to the hash map
-    size_t n_points = onlyRays.size();
-    if(n_points > 0){
-      submapAlignBlock_.voxelHashMap.AddPoints(onlyRays);
+    if (submapConfig_.useMap2MapFactors && !endpoints.empty()) {
+      submapAlignBlock_.voxelHashMap.AddPoints(endpoints);
       auto& hash = submapAlignBlock_.voxelHashMap;
       hash.max_distance_ = submapConfig_.planeWindowHalfExtent;
-      const Eigen::Vector3d center = vecRayMeasurements.back().first.translation().cast<double>();
+      const auto& center = *localSensor;
       const double pruneTrigger = std::max(
           double(hash.voxel_size_), std::min(2.0, 0.1 * hash.max_distance_));
       const bool movedEnough = !submapAlignBlock_.windowPruneInitialized
@@ -2773,6 +2801,7 @@ namespace okvis {
         hash.AddPoints(points);
       }
     }
+    return localSensor;
   }
 
 }

@@ -26,6 +26,8 @@ option (USE_GPU
         "Use keypoint classification with GPU inference, requires torch with Cuda" OFF)
 option (USE_HFNET
         "Use HFNet TensorRT deep feature extractor and global descriptor loop closure" OFF)
+option (USE_LIDAR_CUDA
+        "Build CUDA preprocessing for LiDAR submaps" ${USE_HFNET})
 option (DO_TIMING
         "Enable timing" ON)
 option (BUILD_SHARED_LIBS
@@ -70,8 +72,11 @@ if(USE_NN AND USE_GPU)
   endif()
 endif()
 
-if(USE_HFNET)
+if(USE_HFNET OR USE_LIDAR_CUDA)
   enable_language(CUDA)
+endif()
+if(USE_LIDAR_CUDA)
+  find_package(CUDAToolkit REQUIRED)
 endif()
 
 if(USE_NN)

@@ -1,6 +1,6 @@
 %YAML:1.0
-# Enable HFNet CUDA postprocessing, realtime Ceres CUDA, and per-frame timing.
-# Omit this setting to use the three OKVIS environment switches independently.
+# Enable HFNet CUDA postprocessing, LiDAR CUDA preprocessing, realtime Ceres CUDA, and per-frame timing.
+# Omit this setting to use the OKVIS environment switches independently.
 enable_cuda: true
 cameras:
   - T_SC: [0.0119141292438965, -0.000945065440359438, 0.99992857763726, 0.0879708589133336,
