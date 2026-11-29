@@ -352,25 +352,56 @@ void LidarPointCloudMap::setLocalWindow(const Eigen::Vector3d& center, double ha
       ++it;
       continue;
     }
-    bool submapChanged = false;
-    for (auto voxel = submap.voxels.begin(); voxel != submap.voxels.end();) {
-      const Eigen::Vector3d world = submap.pose * voxel->second;
-      if (!insideLocalWindow(world)) {
-        voxel = submap.voxels.erase(voxel);
-        submapChanged = true;
-        changed = true;
-      } else {
-        ++voxel;
+    bool outside = submap.voxels.empty();
+    if (!outside) {
+      // Use the current anchor pose and the same window-relative coordinates
+      // as the point test, including its closed boundary.
+      Eigen::AlignedBox3d windowRelativeBounds;
+      for (int corner = 0; corner < 8; ++corner) {
+        const Eigen::Vector3d world = submap.pose
+            * submap.localBounds.corner(static_cast<Eigen::AlignedBox3d::CornerType>(corner));
+        const Eigen::Vector3d offset = world - center;
+        if (!offset.allFinite()) {
+          windowRelativeBounds.setEmpty();
+          break;
+        }
+        windowRelativeBounds.extend(offset);
+      }
+      if (!windowRelativeBounds.isEmpty()) {
+        const auto minimum = windowRelativeBounds.min().array();
+        const auto maximum = windowRelativeBounds.max().array();
+        if ((minimum >= -halfExtent).all() && (maximum <= halfExtent).all()) {
+          ++it;
+          continue;
+        }
+        outside = (minimum > halfExtent).any() || (maximum < -halfExtent).any();
       }
     }
-    if (submap.voxels.empty()) {
-      submap.cachedPoints.reset();
+
+    if (!outside) {
+      Eigen::AlignedBox3d remainingBounds;
+      bool submapChanged = false;
+      for (auto voxel = submap.voxels.begin(); voxel != submap.voxels.end();) {
+        if (insideLocalWindow(submap.pose * voxel->second)) {
+          remainingBounds.extend(voxel->second);
+          ++voxel;
+        } else {
+          voxel = submap.voxels.erase(voxel);
+          submapChanged = true;
+        }
+      }
+      submap.localBounds = remainingBounds;
+      if (submapChanged) {
+        submap.cachedPoints.reset();
+        changed = true;
+      }
+    }
+    if (outside || submap.voxels.empty()) {
       // An empty anchor is recreated by addPoints/updatePose when it becomes
       // active again; removing it avoids retaining a growing submap index.
       it = submaps_.erase(it);
       changed = true;
     } else {
-      if (submapChanged) submap.cachedPoints.reset();
       ++it;
     }
   }
@@ -468,7 +499,10 @@ void LidarPointCloudMap::addPoints(uint64_t id, const Eigen::Isometry3d& initial
     for (const auto& point : points) {
       if (localWindowEnabled_ && archiveDirectory_.empty()
           && !insideLocalWindow(submap.pose * point)) continue;
-      changed = insert(submap.voxels, point) || changed;
+      if (insert(submap.voxels, point)) {
+        submap.localBounds.extend(point);
+        changed = true;
+      }
       if (!archiveDirectory_.empty() && submap.voxels.size() >= chunkPointLimit_) {
         archiveSubmap(id, submap);
       }
@@ -573,6 +607,7 @@ void LidarPointCloudMap::archiveSubmap(uint64_t id, Submap& submap) {
   }
   submap.cachedPoints.reset();
   Voxels().swap(submap.voxels);
+  submap.localBounds.setEmpty();
 }
 
 size_t LidarPointCloudMap::residentSubmapCount() const {

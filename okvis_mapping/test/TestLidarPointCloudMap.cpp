@@ -125,6 +125,9 @@ void archiveChecks() {
   check(oldMixedCloud.size() == 9, "Unfiltered display mutated an earlier mixed snapshot");
   for (const auto& point : oldMixedCloud)
     check(std::abs(point.y() - 0.03) < 1e-6, "Old mixed display snapshot inherited a new pose");
+  mixed.setLocalWindow(Eigen::Vector3d::Constant(100.0), 1.0);
+  check(okvis::LidarPointCloudMap::assembleUnfiltered(mixed.snapshot()).size() == 10,
+        "Window sweep removed an archived submap or its resident tail");
   // Corruption is surfaced instead of quietly returning an incomplete map.
   const auto corrupt = map.snapshot();
   fs::resize_file(corrupt.front().archive->filename, 4);
@@ -204,6 +207,47 @@ void submapRetentionChecks() {
   catch (const std::invalid_argument&) { rejected = true; }
   check(rejected, "Zero resident submap limit was accepted");
 }
+
+void localWindowBoundsChecks() {
+  using Map = okvis::LidarPointCloudMap;
+  const auto identity = Eigen::Isometry3d::Identity();
+  Map map(0.1);
+  map.addPoints(1, identity, {{-1.1, 1.1, 0.1}, {0.1, 0.1, 0.1}});
+  map.addPoints(2, identity, {{6.0, 0.0, 0.0}, {8.0, 0.0, 0.0}});
+  map.addPoints(3, identity, {{5.0, 0.0, 0.0}, {-5.0, 0.0, 0.0}, {-6.0, 0.0, 0.0}});
+  map.addPoints(4, identity, {{-9.0, 0.0, 0.0}, {9.0, 0.0, 0.0}});
+  map.addPoints(5, identity, {{std::nextafter(5.0, 6.0), 1.0, 0.0}});
+  const auto initial = map.snapshot();
+  const auto revision = map.revision();
+  map.setLocalWindow(Eigen::Vector3d::Zero(), 5.0);
+  const auto remaining = map.snapshot();
+  check(remaining.size() == 2 && remaining[0].id == 1 && remaining[1].id == 3
+      && map.revision() > revision, "Window sweep retained an outside submap");
+  check(remaining[0].points == initial[0].points, "Window sweep rebuilt an inside submap snapshot");
+  check(remaining[1].points->size() == 2 && contains(*remaining[1].points, {5.0, 0.0, 0.0})
+      && contains(*remaining[1].points, {-5.0, 0.0, 0.0}), "Window sweep lost a point on the boundary");
+  check(initial[1].points->size() == 2 && initial[2].points->size() == 3,
+        "Window sweep changed a previously published snapshot");
+
+  auto corrected = identity;
+  corrected.linear() = Eigen::AngleAxisd(0.63, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  corrected.translation() = Eigen::Vector3d(0, 4, 0);
+  map.updatePose(3, corrected, true, 10);
+  map.addPoints(1, identity, {{4.1, -3.1, 0.1}});
+  const auto correctedSnapshot = map.snapshot();
+  const Eigen::Vector3d center(2.0, -1.0, 0.0);
+  Map::Points expected;
+  for (const auto& point : Map::assembleUnfiltered(correctedSnapshot)) {
+    if ((point - center).cwiseAbs().maxCoeff() <= 4.0) expected.push_back(point);
+  }
+  map.setLocalWindow(center, 4.0);
+  const auto actual = Map::assembleUnfiltered(map.snapshot());
+  check(actual.size() == expected.size(), "Window sweep differs from pointwise crop after a pose correction");
+  for (const auto& point : expected) {
+    check(contains(actual, point), "Window sweep lost a point after a pose correction");
+  }
+}
+
 void run() {
   const auto identity = Eigen::Isometry3d::Identity();
   okvis::LidarPointCloudMap map(1.0);
@@ -266,6 +310,7 @@ void run() {
   check(invalid, "Invalid map resolution accepted");
   unfilteredDisplayChecks();
   submapRetentionChecks();
+  localWindowBoundsChecks();
   archiveChecks();
 }
 } // namespace

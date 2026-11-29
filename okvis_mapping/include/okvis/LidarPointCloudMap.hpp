@@ -121,6 +121,7 @@ class LidarPointCloudMap {
     uint64_t lastPointUpdate = 0;
     mutable std::shared_ptr<const Points> cachedPoints;
     Voxels voxels;
+    Eigen::AlignedBox3d localBounds;  ///< Bounds of resident local-map points.
     std::vector<std::shared_ptr<const ArchiveChunk>> chunks;
   };
   Key key(const Eigen::Vector3d& point) const;

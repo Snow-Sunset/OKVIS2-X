@@ -1255,9 +1255,11 @@ namespace okvis {
         TimerSwitchable cloudUpdate("9.2.3 LiDAR local point cloud update");
         std::lock_guard lock(pointCloudMapMutex_);
         if (!submapConfig_.pointCloudPersistentChunks && localSensor) {
+          TimerSwitchable windowUpdate("9.2.3.1 LiDAR point cloud window update");
           const Eigen::Vector3d worldSensor = (T_WK.T() * localSensor->homogeneous()).head<3>();
           pointCloudMap_->setLocalWindow(worldSensor, submapConfig_.pointCloudWindowHalfExtent);
         }
+        TimerSwitchable pointInsert("9.2.3.2 LiDAR point cloud insertion");
         pointCloudMap_->addPoints(prevKeyframeId_, Eigen::Isometry3d(T_WK.T()), endpoints);
       }
       // Now we transform the measurements into the map frame for integration
