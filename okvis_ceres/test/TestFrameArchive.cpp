@@ -270,6 +270,10 @@ void testInMemoryHistory(const std::filesystem::path& directory) {
 
 class Graph : public okvis::ViGraphEstimator {
  public:
+  Eigen::Vector3d archivedVelocity(okvis::StateId id) const {
+    const auto& state = anyState_.at(id);
+    return states_.at(state.keyframeId).pose->estimate().C() * state.v_Sk;
+  }
   std::weak_ptr<::ceres::CostFunction> firstFactor() const {
     return states_.at(okvis::StateId(1)).submapReferenceLinks.front().errorTerm;
   }
@@ -281,6 +285,23 @@ class Graph : public okvis::ViGraphEstimator {
     return true;
   }
 };
+void testEliminatedStateVelocity() {
+  Graph graph;
+  graph.addCamera(okvis::CameraParameters{});
+  graph.addImu(imuParameters());
+  graph.addStatesInitialise(okvis::Time(1, 0), {}, cameraSystem());
+  graph.addStatesPropagate(okvis::Time(2, 0), {}, false);
+  graph.addStatesPropagate(okvis::Time(3, 0), {}, true);
+  const okvis::StateId keyframeId(1);
+  const okvis::StateId frameId(2);
+  auto state = graph.speedAndBias(frameId);
+  state.head<3>() = Eigen::Vector3d(1.5, -0.5, 0.25);
+  check(graph.setSpeedAndBias(frameId, state), "Cannot set test frame velocity");
+  check(graph.eliminateStateByImuMerge(frameId, keyframeId), "Cannot eliminate test frame");
+  check(graph.archivedVelocity(frameId).isApprox(state.head<3>()),
+      "Archived frame velocity changed to the reference keyframe velocity");
+}
+
 void testFactorLifetime() {
   Graph graph;
   graph.addCamera(okvis::CameraParameters{});
@@ -409,6 +430,7 @@ int main() {
     std::filesystem::create_directories(directory / "frames");
     testPayload(directory); testPayloadIntegrity(directory);
     testBackendCache(directory / "frames"); testInMemoryHistory(directory / "ram-only");
+    testEliminatedStateVelocity();
     testFactorLifetime();
     testTwoPoseArchive(directory, false); testTwoPoseArchive(directory, true);
     std::filesystem::remove_all(directory);
