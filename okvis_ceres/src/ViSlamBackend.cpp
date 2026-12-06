@@ -32,6 +32,12 @@
 #include <okvis/ViSlamBackend.hpp>
 #include <okvis/PseudoInverse.hpp>
 #include <okvis/Component.hpp>
+#include <okvis/cameras/EquidistantDistortion.hpp>
+#include <okvis/cameras/EucmCamera.hpp>
+#include <okvis/cameras/NoDistortion.hpp>
+#include <okvis/cameras/PinholeCamera.hpp>
+#include <okvis/cameras/RadialTangentialDistortion.hpp>
+#include <okvis/cameras/RadialTangentialDistortion8.hpp>
 #include <okvis/timing/FrameTimings.hpp>
 #include <okvis/timing/Timer.hpp>
 
@@ -322,6 +328,141 @@ bool ViSlamBackend::addStates(MultiFramePtr multiFrame, const ImuMeasurementDequ
     imuFrames_.insert(id);
     return id.isInitialised();
   }
+}
+
+bool ViSlamBackend::initialiseFromWindow(
+    const std::vector<MultiFramePtr>& frames,
+    const std::vector<bool>& isKeyframe,
+    const std::vector<kinematics::Transformation>& T_WS,
+    const std::vector<SpeedAndBias>& speedAndBiases,
+    const ImuMeasurementDeque& imuMeasurements,
+    const ViGraph::InitialPriorConfig& priorConfig,
+    const std::vector<init::TriangulatedLandmark>& landmarks) {
+  const size_t N = frames.size();
+  if (N < 2 || isKeyframe.size() != N || T_WS.size() != N || speedAndBiases.size() != N) {
+    return false;
+  }
+  OKVIS_ASSERT_TRUE(Exception, multiFrames_.empty(), "initialiseFromWindow requires empty backend")
+  OKVIS_ASSERT_TRUE(Exception, !isLoopClosing_, "not allowed during loop closure")
+
+  std::vector<StateId> stateIds;
+  stateIds.reserve(N);
+
+  // Frame 0: initialise both graphs with the gravity-aligned pose & calibrated priors.
+  {
+    const StateId id = realtimeGraph_.addStatesInitialiseWithSolution(
+        frames[0]->timestamp(), T_WS[0], speedAndBiases[0], priorConfig, frames[0]->cameraSystem());
+    fullGraph_.addStatesInitialiseWithSolution(
+        frames[0]->timestamp(), T_WS[0], speedAndBiases[0], priorConfig, frames[0]->cameraSystem());
+    if (!id.isInitialised() || id.value() != 1) return false;
+    frames[0]->setId(id.value());
+    multiFrames_[id] = frames[0];
+    trackFramePayload(id, frames[0]);
+    AuxiliaryState aux;
+    aux.isImuFrame = true;
+    aux.isKeyframe = true;
+    aux.loopId = id;
+    auxiliaryStates_[id] = aux;
+    imuFrames_.insert(id);
+    stateIds.push_back(id);
+  }
+
+  // Frames 1..N-1: add pre-solved states and re-preintegrated IMU links to both graphs.
+  for (size_t i = 1; i < N; ++i) {
+    const bool kf = isKeyframe[i];
+    const StateId id = realtimeGraph_.addStatesFixedInitial(
+        frames[i]->timestamp(), T_WS[i], speedAndBiases[i], imuMeasurements, kf);
+    fullGraph_.addStatesFixedInitial(
+        frames[i]->timestamp(), T_WS[i], speedAndBiases[i], imuMeasurements, kf);
+    if (!id.isInitialised()) return false;
+    frames[i]->setId(id.value());
+    multiFrames_[id] = frames[i];
+    trackFramePayload(id, frames[i]);
+    AuxiliaryState aux;
+    aux.isImuFrame = true;
+    aux.isKeyframe = kf;
+    aux.loopId = id;
+    auxiliaryStates_[id] = aux;
+    imuFrames_.insert(id);
+    stateIds.push_back(id);
+  }
+
+  // Helper to dispatch addObservation across all supported OKVIS camera models.
+  auto addObsDynamic = [&](LandmarkId lmId, StateId stateId, size_t camIdx, size_t kptIdx) -> bool {
+    const auto& frame = multiFrames_.at(stateId);
+    if (camIdx >= frame->numFrames() || kptIdx >= frame->numKeypoints(camIdx)) return false;
+    if (isObserved(KeypointIdentifier(stateId.value(), camIdx, kptIdx))) return false;
+    if (frame->geometryAs<cameras::EucmCamera>(camIdx)) {
+      return addObservation<cameras::EucmCamera>(lmId, stateId, camIdx, kptIdx, true);
+    }
+    switch (frame->cameraSystem().distortionType(camIdx)) {
+      case cameras::NCameraSystem::Equidistant:
+        return addObservation<cameras::PinholeCamera<cameras::EquidistantDistortion>>(
+            lmId, stateId, camIdx, kptIdx, true);
+      case cameras::NCameraSystem::RadialTangential:
+        return addObservation<cameras::PinholeCamera<cameras::RadialTangentialDistortion>>(
+            lmId, stateId, camIdx, kptIdx, true);
+      case cameras::NCameraSystem::RadialTangential8:
+        return addObservation<cameras::PinholeCamera<cameras::RadialTangentialDistortion8>>(
+            lmId, stateId, camIdx, kptIdx, true);
+      case cameras::NCameraSystem::NoDistortion:
+      default:
+        return addObservation<cameras::PinholeCamera<cameras::NoDistortion>>(
+            lmId, stateId, camIdx, kptIdx, true);
+    }
+  };
+
+  // Add all triangulated landmarks and their cam0 / cam1 inlier observations.
+  size_t landmarksAdded = 0;
+  for (const auto& lm : landmarks) {
+    // Pre-collect valid, unobserved (camIdx, frameIdx, keypointIdx) tuples before creating landmark.
+    std::vector<std::tuple<size_t, size_t, size_t>> validObs;
+    auto collectObs = [&](size_t camIdx, const std::vector<init::FeatureObservation>& obsList) {
+      for (const auto& obs : obsList) {
+        if (obs.frameIdx >= N) continue;
+        const auto& frame = frames[obs.frameIdx];
+        if (camIdx >= frame->numFrames() || obs.keypointIdx >= frame->numKeypoints(camIdx)) continue;
+        const StateId sid = stateIds[obs.frameIdx];
+        if (isObserved(KeypointIdentifier(sid.value(), camIdx, obs.keypointIdx))) continue;
+        validObs.emplace_back(camIdx, obs.frameIdx, obs.keypointIdx);
+      }
+    };
+    collectObs(0, lm.cam0Inliers);
+    if (frames[0]->numFrames() > 1) {
+      collectObs(1, lm.cam1Inliers);
+    }
+    if (validObs.size() < 2) continue;
+
+    const Eigen::Vector4d hp(lm.point_W.x(), lm.point_W.y(), lm.point_W.z(), 1.0);
+    const LandmarkId lmId = addLandmark(hp, true);
+    size_t obsCount = 0;
+    for (const auto& [camIdx, fIdx, kptIdx] : validObs) {
+      const StateId sid = stateIds[fIdx];
+      if (addObsDynamic(lmId, sid, camIdx, kptIdx)) {
+        frames[fIdx]->setLandmarkId(camIdx, kptIdx, lmId.value());
+        frames[fIdx]->setLandmark(camIdx, kptIdx, hp, true);
+        ++obsCount;
+      }
+    }
+    if (obsCount < 2) {
+      for (const auto& [camIdx, fIdx, kptIdx] : validObs) {
+        const StateId sid = stateIds[fIdx];
+        if (isObserved(KeypointIdentifier(sid.value(), camIdx, kptIdx))) {
+          removeObservation(sid, camIdx, kptIdx);
+        }
+      }
+      realtimeGraph_.removeLandmark(lmId);
+      fullGraph_.removeLandmark(lmId);
+    } else {
+      ++landmarksAdded;
+    }
+  }
+
+  LOG(INFO) << "[ViSlamBackend] Initialised graphs from window: " << N << " frames, "
+            << landmarksAdded << " landmarks, b_g=" << speedAndBiases[0].segment<3>(3).transpose()
+            << ", b_a=" << speedAndBiases[0].tail<3>().transpose()
+            << ", v_0=" << speedAndBiases[0].head<3>().transpose();
+  return landmarksAdded > 0;
 }
 
 void ViSlamBackend::printStates(StateId stateId, std::ostream &buffer) const

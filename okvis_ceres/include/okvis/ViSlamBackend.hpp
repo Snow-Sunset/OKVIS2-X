@@ -25,6 +25,7 @@
 
 #include <okvis/PlaneMap.hpp>
 #include <okvis/ViGraphEstimator.hpp>
+#include <okvis/init/ShortWindowViRefiner.hpp>
 #include "se/map/map.hpp"
 
 #include <Eigen/StdVector>
@@ -127,6 +128,18 @@ class ViSlamBackend //: public VioBackendInterface
   bool addStates(okvis::MultiFramePtr multiFrame,
                  const okvis::ImuMeasurementDeque & imuMeasurements,
                  bool asKeyframe);
+
+  /**
+   * @brief Atomically initialize both realtimeGraph_ and fullGraph_ from a pre-solved
+   *        and refined startup window (poses, velocities, biases, IMU factors, landmarks).
+   */
+  bool initialiseFromWindow(const std::vector<MultiFramePtr>& frames,
+                            const std::vector<bool>& isKeyframe,
+                            const std::vector<kinematics::Transformation>& T_WS,
+                            const std::vector<SpeedAndBias>& speedAndBiases,
+                            const ImuMeasurementDeque& imuMeasurements,
+                            const ViGraph::InitialPriorConfig& priorConfig,
+                            const std::vector<init::TriangulatedLandmark>& landmarks);
 
   /**
    * @brief Prints state information to buffer.

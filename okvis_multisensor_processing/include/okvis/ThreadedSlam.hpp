@@ -35,6 +35,7 @@
 #include <okvis/Measurements.hpp>
 #include <okvis/RealtimeLidarMeasurementBuffer.hpp>
 #include <okvis/Frontend.hpp>
+#include <okvis/ViInitializer.hpp>
 #include <okvis/TrackingFrontend.hpp>
 #include <okvis/MultiFrame.hpp>
 #include <okvis/Parameters.hpp>
@@ -323,6 +324,8 @@ private:
   std::atomic<uint64_t> rawImageDrops_{0};
   std::atomic<uint64_t> lidarDrivenBackendFrames_{0};
   std::atomic<uint64_t> lidarConsumerTimeNs_{0};
+  std::atomic<uint64_t> initImuTrimTimeNs_{0};
+  std::unique_ptr<ViInitializer> viInitializer_;
   std::array<double, 256> trackingDurationsMs_{};
   size_t trackingTimingCount_ = 0;
   size_t trackingTimingIndex_ = 0;

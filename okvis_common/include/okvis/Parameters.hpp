@@ -163,6 +163,19 @@ struct EstimatorParameters {
   int full_graph_num_threads; ///< Number of threads for the full (background) optimisation.
   double p_dbow; ///< Match threshold for dBoW -- unfortunately this varies with setups.
   double drift_percentage_heuristic; ///< % allowed drift in loop closures rel. to dist. travelled.
+  // DRT-l + short-window VI-BA initialization settings (optional in YAML; defaults active when IMU is used).
+  bool use_drt_init = true; ///< Use DRT-l + short-window VI-BA initializer before first graph state.
+  bool drt_strict_parity = false; ///< Official DRT-l parity mode (cam0 only, b_a=0, no stereo rescue).
+  bool drt_allow_static_stereo_handoff = true; ///< Fast stereo handoff after verified stationary calibration.
+  int drt_window_min_frames = 8; ///< Minimum keyframes in dynamic initialization window.
+  int drt_window_max_frames = 12; ///< Maximum keyframes in dynamic initialization window.
+  double drt_min_keyframe_dt = 0.12; ///< Minimum time spacing between candidate init keyframes [s].
+  double drt_min_window_duration = 1.0; ///< Minimum total time span of dynamic init window [s].
+  double drt_static_min_duration = 0.8; ///< Minimum stationary duration for static gyro/gravity calibration [s].
+  bool drt_enable_zupt = true; ///< Enable dual visual+IMU zero-velocity update constraints during init.
+  double drt_zupt_vel_sigma = 0.02; ///< ZUPT zero-velocity std [m/s].
+  double drt_zupt_pos_sigma = 0.005; ///< ZUPT zero-relative-translation std [m].
+  double drt_zupt_rot_sigma = 0.002; ///< ZUPT zero-relative-rotation std [rad].
 };
 
 /**

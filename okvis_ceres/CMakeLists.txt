@@ -24,6 +24,9 @@ add_library(${LIB_NAME}
   include/okvis/ceres/HomogeneousPointLocalParameterization.hpp
   include/okvis/ceres/HomogeneousPointParameterBlock.hpp
   include/okvis/ceres/ImuError.hpp
+  include/okvis/ceres/ImuPreintegrator.hpp
+  include/okvis/init/DrtInitializer.hpp
+  include/okvis/init/ShortWindowViRefiner.hpp
   include/okvis/ceres/ParameterBlock.hpp
   include/okvis/ceres/ParameterBlockSized.hpp
   include/okvis/ceres/PoseError.hpp
@@ -47,6 +50,9 @@ add_library(${LIB_NAME}
   src/HomogeneousPointLocalParameterization.cpp
   src/HomogeneousPointParameterBlock.cpp
   src/ImuError.cpp
+  src/ImuPreintegrator.cpp
+  src/init/DrtInitializer.cpp
+  src/init/ShortWindowViRefiner.cpp
   src/PoseError.cpp
   src/PoseLocalParameterization.cpp
   src/PoseParameterBlock.cpp
@@ -117,6 +123,9 @@ if(BUILD_TESTS OR BUILD_POINT_TO_PLANE_TESTS)
   add_executable(okvis_point_to_plane_test test/TestPointToPlane.cpp)
   target_link_libraries(okvis_point_to_plane_test PRIVATE okvis::Ceres)
   add_test(NAME okvis_point_to_plane COMMAND okvis_point_to_plane_test)
+  add_executable(okvis_drt_init_test test/TestDrtInitialization.cpp)
+  target_link_libraries(okvis_drt_init_test PRIVATE okvis::Ceres)
+  add_test(NAME okvis_drt_init COMMAND okvis_drt_init_test)
 endif()
 
 if(BUILD_TESTS)

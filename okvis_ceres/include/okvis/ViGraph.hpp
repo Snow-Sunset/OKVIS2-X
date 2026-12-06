@@ -121,6 +121,35 @@ class ViGraph
    */
   int addGps(const okvis::GpsParameters & gpsParameters);
 
+  /// \brief Prior configuration for pre-solved first-state initialization.
+  struct InitialPriorConfig {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    Eigen::Vector3d velocityPriorMean = Eigen::Vector3d::Zero();
+    double speedVariance = 1.0e4;  ///< Finite positive variance (1e4 for dynamic, ~0.01 for static).
+    Eigen::Vector3d bgPriorMean = Eigen::Vector3d::Zero();
+    double bgPriorSigma = 0.01;
+    Eigen::Vector3d baPriorMean = Eigen::Vector3d::Zero();
+    double baPriorSigma = 0.1;
+  };
+
+  /**
+   * @brief Add the first state using a pre-solved gravity-aligned pose, speed/bias, and prior.
+   */
+  StateId addStatesInitialiseWithSolution(const Time& timestamp,
+                                          const kinematics::Transformation& T_WS,
+                                          const SpeedAndBias& speedAndBias,
+                                          const InitialPriorConfig& priorConfig,
+                                          const cameras::NCameraSystem& nCameraSystem);
+
+  /**
+   * @brief Add a subsequent state with pre-solved pose and speed/bias (re-preintegrating IMU).
+   */
+  StateId addStatesFixedInitial(const Time& timestamp,
+                                const kinematics::Transformation& T_WS,
+                                const SpeedAndBias& speedAndBias,
+                                const ImuMeasurementDeque& imuMeasurements,
+                                bool isKeyframe);
+
   // add states
   /**
    * @brief Add a new state and initialise position to zero translation and orientation with IMU.

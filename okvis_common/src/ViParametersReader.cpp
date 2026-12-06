@@ -467,6 +467,42 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.estimator.p_dbow);
   parseEntry(file["estimator_parameters"], "drift_percentage_heuristic",
              viParameters_.estimator.drift_percentage_heuristic);
+  viParameters_.estimator.use_drt_init = estimatorDefaults.use_drt_init;
+  if (!estimatorNode["use_drt_init"].empty())
+    parseEntry(estimatorNode, "use_drt_init", viParameters_.estimator.use_drt_init);
+  viParameters_.estimator.drt_strict_parity = estimatorDefaults.drt_strict_parity;
+  if (!estimatorNode["drt_strict_parity"].empty())
+    parseEntry(estimatorNode, "drt_strict_parity", viParameters_.estimator.drt_strict_parity);
+  viParameters_.estimator.drt_allow_static_stereo_handoff = estimatorDefaults.drt_allow_static_stereo_handoff;
+  if (!estimatorNode["drt_allow_static_stereo_handoff"].empty())
+    parseEntry(estimatorNode, "drt_allow_static_stereo_handoff", viParameters_.estimator.drt_allow_static_stereo_handoff);
+  viParameters_.estimator.drt_window_min_frames = estimatorDefaults.drt_window_min_frames;
+  if (!estimatorNode["drt_window_min_frames"].empty())
+    parseEntry(estimatorNode, "drt_window_min_frames", viParameters_.estimator.drt_window_min_frames);
+  viParameters_.estimator.drt_window_max_frames = estimatorDefaults.drt_window_max_frames;
+  if (!estimatorNode["drt_window_max_frames"].empty())
+    parseEntry(estimatorNode, "drt_window_max_frames", viParameters_.estimator.drt_window_max_frames);
+  viParameters_.estimator.drt_min_keyframe_dt = estimatorDefaults.drt_min_keyframe_dt;
+  if (!estimatorNode["drt_min_keyframe_dt"].empty())
+    parseEntry(estimatorNode, "drt_min_keyframe_dt", viParameters_.estimator.drt_min_keyframe_dt);
+  viParameters_.estimator.drt_min_window_duration = estimatorDefaults.drt_min_window_duration;
+  if (!estimatorNode["drt_min_window_duration"].empty())
+    parseEntry(estimatorNode, "drt_min_window_duration", viParameters_.estimator.drt_min_window_duration);
+  viParameters_.estimator.drt_static_min_duration = estimatorDefaults.drt_static_min_duration;
+  if (!estimatorNode["drt_static_min_duration"].empty())
+    parseEntry(estimatorNode, "drt_static_min_duration", viParameters_.estimator.drt_static_min_duration);
+  viParameters_.estimator.drt_enable_zupt = estimatorDefaults.drt_enable_zupt;
+  if (!estimatorNode["drt_enable_zupt"].empty())
+    parseEntry(estimatorNode, "drt_enable_zupt", viParameters_.estimator.drt_enable_zupt);
+  viParameters_.estimator.drt_zupt_vel_sigma = estimatorDefaults.drt_zupt_vel_sigma;
+  if (!estimatorNode["drt_zupt_vel_sigma"].empty())
+    parseEntry(estimatorNode, "drt_zupt_vel_sigma", viParameters_.estimator.drt_zupt_vel_sigma);
+  viParameters_.estimator.drt_zupt_pos_sigma = estimatorDefaults.drt_zupt_pos_sigma;
+  if (!estimatorNode["drt_zupt_pos_sigma"].empty())
+    parseEntry(estimatorNode, "drt_zupt_pos_sigma", viParameters_.estimator.drt_zupt_pos_sigma);
+  viParameters_.estimator.drt_zupt_rot_sigma = estimatorDefaults.drt_zupt_rot_sigma;
+  if (!estimatorNode["drt_zupt_rot_sigma"].empty())
+    parseEntry(estimatorNode, "drt_zupt_rot_sigma", viParameters_.estimator.drt_zupt_rot_sigma);
 
   // Some options for how and what to output.
   const auto outputNode = file["output_parameters"];

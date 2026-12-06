@@ -402,6 +402,156 @@ StateId ViGraph::addStatesInitialise(
   return id;
 }
 
+StateId ViGraph::addStatesInitialiseWithSolution(
+    const Time& timestamp,
+    const kinematics::Transformation& T_WS,
+    const SpeedAndBias& speedAndBias,
+    const InitialPriorConfig& priorConfig,
+    const cameras::NCameraSystem& nCameraSystem) {
+  State state;
+  state.timestamp = timestamp;
+  state.isKeyframe = true;
+  OKVIS_ASSERT_TRUE_DBG(Exception, states_.empty(), "states added before...")
+  StateId id(1);
+
+  state.pose.reset(new ceres::PoseParameterBlock(T_WS, id.value(), timestamp));
+  state.speedAndBias.reset(
+      new ceres::SpeedAndBiasParameterBlock(speedAndBias, id.value(), timestamp));
+  problem_->AddParameterBlock(state.pose->parameters(), 7, &poseManifold_);
+  state.pose->setLocalParameterizationPtr(&poseManifold_);
+  problem_->AddParameterBlock(state.speedAndBias->parameters(), 9);
+  for (size_t i = 0; i < cameraParametersVec_.size(); ++i) {
+    const kinematics::Transformation T_SC = *nCameraSystem.T_SC(i);
+    state.extrinsics.push_back(
+        std::shared_ptr<ceres::PoseParameterBlock>(
+            new ceres::PoseParameterBlock(T_SC, id.value(), timestamp)));
+    problem_->AddParameterBlock(state.extrinsics.back()->parameters(), 7, &poseManifold_);
+    state.extrinsics.back()->setLocalParameterizationPtr(&poseManifold_);
+  }
+
+  kinematics::Transformation T_GW0;
+  T_GW0.setIdentity();
+  state.T_GW.reset(new ceres::PoseParameterBlock(T_GW0, id.value(), timestamp));
+  problem_->AddParameterBlock(state.T_GW->parameters(), 7, &gpsExtrinsicLocalParametrisation_);
+  state.T_GW->setLocalParameterizationPtr(&gpsExtrinsicLocalParametrisation_);
+  problem_->SetParameterBlockVariable(state.T_GW->parameters());
+
+  // 4-DoF pose gauge prior (position + yaw fixed, roll & pitch free when IMU is enabled).
+  Eigen::Matrix<double, 6, 1> informationDiag = Eigen::Matrix<double, 6, 1>::Ones();
+  informationDiag[0] = 1.0e8;
+  informationDiag[1] = 1.0e8;
+  informationDiag[2] = 1.0e8;
+  if (imuParametersVec_.at(0).use) {
+    informationDiag[3] = 0.0;
+    informationDiag[4] = 0.0;
+  } else {
+    informationDiag[3] = 1.0e2;
+    informationDiag[4] = 1.0e2;
+  }
+  informationDiag[5] = 1.0e2;
+  state.posePrior.errorTerm.reset(new ceres::PoseError(T_WS, informationDiag));
+  state.posePrior.residualBlockId = problem_->AddResidualBlock(
+      state.posePrior.errorTerm.get(), nullptr, state.pose->parameters());
+
+  // Safe SpeedAndBiasError prior (always strictly positive variances so LLT/inverse never fail).
+  SpeedAndBias priorMean;
+  priorMean.head<3>() = priorConfig.velocityPriorMean;
+  priorMean.segment<3>(3) = priorConfig.bgPriorMean;
+  priorMean.tail<3>() = priorConfig.baPriorMean;
+  const double vVar = std::max(priorConfig.speedVariance, 1.0e-6);
+  const double bgSigma = std::max(priorConfig.bgPriorSigma, 1.0e-5);
+  const double baSigma = std::max(priorConfig.baPriorSigma, 1.0e-5);
+  state.speedAndBiasPrior.errorTerm.reset(
+      new ceres::SpeedAndBiasError(priorMean, vVar, bgSigma * bgSigma, baSigma * baSigma));
+  state.speedAndBiasPrior.residualBlockId = problem_->AddResidualBlock(
+      state.speedAndBiasPrior.errorTerm.get(), nullptr, state.speedAndBias->parameters());
+
+  for (size_t i = 0; i < cameraParametersVec_.size(); ++i) {
+    if (cameraParametersVec_.at(i).online_calibration.do_extrinsics) {
+      PosePrior extrinsicsPrior;
+      const double sigma_r = cameraParametersVec_.at(i).online_calibration.sigma_r;
+      const double sigma_alpha = cameraParametersVec_.at(i).online_calibration.sigma_alpha;
+      extrinsicsPrior.errorTerm.reset(
+          new ceres::PoseError(state.extrinsics.at(i)->estimate(),
+                               sigma_r * sigma_r, sigma_alpha * sigma_alpha));
+      extrinsicsPrior.residualBlockId = problem_->AddResidualBlock(
+          extrinsicsPrior.errorTerm.get(), nullptr, state.extrinsics.at(i)->parameters());
+      state.extrinsicsPriors.push_back(extrinsicsPrior);
+    } else {
+      problem_->SetParameterBlockConstant(state.extrinsics.at(i)->parameters());
+      state.extrinsics.at(i)->setFixed(true);
+    }
+  }
+
+  states_[id] = state;
+  AnyState anyState;
+  anyState.timestamp = state.timestamp;
+  anyState.T_Sk_S = kinematics::Transformation::Identity();
+  anyState.v_Sk = Eigen::Vector3d::Zero();
+  anyState_[id] = anyState;
+  return id;
+}
+
+StateId ViGraph::addStatesFixedInitial(
+    const Time& timestamp,
+    const kinematics::Transformation& T_WS,
+    const SpeedAndBias& speedAndBias,
+    const ImuMeasurementDeque& imuMeasurements,
+    bool isKeyframe) {
+  State state;
+  state.timestamp = timestamp;
+  state.isKeyframe = isKeyframe;
+  StateId id(states_.rbegin()->first + 1);
+  State& lastState = states_.rbegin()->second;
+
+  state.pose.reset(new ceres::PoseParameterBlock(T_WS, id.value(), timestamp));
+  problem_->AddParameterBlock(state.pose->parameters(), 7, &poseManifold_);
+  state.pose->setLocalParameterizationPtr(&poseManifold_);
+  state.speedAndBias.reset(
+      new ceres::SpeedAndBiasParameterBlock(speedAndBias, id.value(), timestamp));
+  problem_->AddParameterBlock(state.speedAndBias->parameters(), 9);
+
+  ImuLink imuLink;
+  if (imuParametersVec_.at(0).use) {
+    OKVIS_ASSERT_TRUE_DBG(Exception,
+                          lastState.timestamp >= imuMeasurements.front().timeStamp,
+                          "Cannot propagate IMU: " << lastState.timestamp << " >= "
+                                                   << imuMeasurements.front().timeStamp)
+    OKVIS_ASSERT_TRUE_DBG(Exception,
+                          timestamp <= imuMeasurements.back().timeStamp,
+                          "Cannot propagate IMU: " << timestamp << " <= "
+                                                   << imuMeasurements.back().timeStamp)
+    auto imuError = std::make_shared<ceres::ImuError>(
+        imuMeasurements, imuParametersVec_.at(0), lastState.timestamp, timestamp);
+    // Explicitly preintegrate at the refined (b_g, b_a) linearization point immediately.
+    imuError->redoPreintegration(lastState.pose->estimate(), lastState.speedAndBias->estimate());
+    imuLink.errorTerm = std::move(imuError);
+  } else {
+    imuLink.errorTerm.reset(new ceres::PseudoImuError(lastState.timestamp, timestamp));
+  }
+  imuLink.residualBlockId = problem_->AddResidualBlock(
+      imuLink.errorTerm.get(), nullptr,
+      lastState.pose->parameters(), lastState.speedAndBias->parameters(),
+      state.pose->parameters(), state.speedAndBias->parameters());
+
+  lastState.nextImuLink = imuLink;
+  state.previousImuLink = imuLink;
+
+  for (size_t i = 0; i < cameraParametersVec_.size(); ++i) {
+    state.extrinsics.push_back(lastState.extrinsics.at(i));
+  }
+  state.T_GW = lastState.T_GW;
+  state.GpsFactors.clear();
+
+  states_[id] = state;
+  AnyState anyState;
+  anyState.timestamp = state.timestamp;
+  anyState.T_Sk_S = kinematics::Transformation::Identity();
+  anyState.v_Sk = Eigen::Vector3d::Zero();
+  anyState_[id] = anyState;
+  return id;
+}
+
 StateId ViGraph::addStatesPropagate(const Time &timestamp,
                                      const ImuMeasurementDeque &imuMeasurements, bool isKeyframe)
 {

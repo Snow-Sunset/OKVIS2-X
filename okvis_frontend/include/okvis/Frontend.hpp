@@ -205,6 +205,9 @@ class Frontend : public ViFrontendInterface {
   bool isInitialized() {
     return isInitialized_;
   }
+  void setInitialized(bool initialized) {
+    isInitialized_ = initialized;
+  }
 
   /// @}
   /// @name Setters related to the BRISK detector

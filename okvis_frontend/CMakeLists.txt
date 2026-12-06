@@ -35,6 +35,7 @@ add_library(${LIB_NAME}
   include/DBoW2/FBrisk.hpp
   include/okvis/DescriptorMatching.hpp
   include/okvis/HfNetExtractor.hpp
+  include/okvis/ViInitializer.hpp
   include/okvis/triangulation/stereo_triangulation.hpp
   include/opengv/absolute_pose/FrameNoncentralAbsoluteAdapter.hpp
   include/opengv/absolute_pose/LoopclosureNoncentralAbsoluteAdapter.hpp
@@ -51,6 +52,7 @@ add_library(${LIB_NAME}
   src/TrackingFrontend.cpp
   src/TemporalFeatureTracker.cpp
   src/TemporalMatching.cpp
+  src/ViInitializer.cpp
   src/LoopclosureNoncentralAbsoluteAdapter.cpp
   src/stereo_triangulation.cpp
 )
@@ -137,6 +139,10 @@ if(BUILD_TESTS OR BUILD_POINT_TO_PLANE_TESTS)
   target_link_libraries(okvis_tracking_frontend_test PRIVATE okvis::Frontend Threads::Threads)
   add_test(NAME okvis_tracking_frontend COMMAND okvis_tracking_frontend_test)
   set_tests_properties(okvis_tracking_frontend PROPERTIES TIMEOUT 30)
+  add_executable(okvis_vi_initializer_test test/TestViInitializer.cpp)
+  target_link_libraries(okvis_vi_initializer_test PRIVATE okvis::Frontend Threads::Threads)
+  add_test(NAME okvis_vi_initializer COMMAND okvis_vi_initializer_test)
+  set_tests_properties(okvis_vi_initializer PROPERTIES TIMEOUT 30)
   add_executable(okvis_async_place_recognition_test test/TestAsyncPlaceRecognition.cpp)
   target_link_libraries(okvis_async_place_recognition_test PRIVATE okvis::Frontend Threads::Threads)
   target_include_directories(okvis_async_place_recognition_test PRIVATE ${DBoW2_INCLUDE_DIRS})

@@ -414,7 +414,7 @@ class LidarSubmapCuda;
         void processSupereightFrames();
 
         /// Process one prepared packet, on the mapping thread or synchronously.
-        void processSupereightFrame(SupereightFrames& frame, LidarSubmapCuda* lidarCuda);
+        void processSupereightFrame(SupereightFrames& frame, LidarSubmapCuda* lidarCuda = nullptr);
 
         bool planeOnlyMapping() const { return bool(viParameters_.lidar) && submapConfig_.lidarPlaneOnly; }
         bool meshEnabled() const { return !planeOnlyMapping() && submapConfig_.write_mesh_output; }

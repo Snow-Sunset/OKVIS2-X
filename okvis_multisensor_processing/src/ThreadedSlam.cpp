@@ -119,6 +119,10 @@ void ThreadedSlam::init()
   }
   estimator_.setDetectorUniformityRadius(parameters_.frontend.detection_threshold);
 
+  if (parameters_.imu.use && parameters_.estimator.use_drt_init) {
+    viInitializer_ = std::make_unique<ViInitializer>(parameters_);
+  }
+
   // time limit if requested
   if(parameters_.estimator.enforce_realtime) {
     estimator_.setOptimisationTimeLimit(
@@ -964,6 +968,105 @@ bool ThreadedSlam::processBackendFrame() {
     }
   }
   refreshTiming.stop();
+
+  // DRT-l + short-window VI-BA startup stage (before first addStates into OKVIS graphs).
+  if (viInitializer_ && estimator_.numFrames() == 0) {
+    auto initStage = stages.measure("vi_initializer");
+    ViInitializer::Output initOut;
+    const bool ready = viInitializer_->addFrame(multiFrame, imuMeasurementDeque_, &initOut);
+    initStage.stop();
+
+    const Time safeTrim = viInitializer_->safeImuTrimTime();
+    if (safeTrim.toNSec() > 0) {
+      initImuTrimTimeNs_.store(safeTrim.toNSec(), std::memory_order_relaxed);
+      while (imuMeasurementDeque_.size() > 2 && imuMeasurementDeque_[1].timeStamp < safeTrim) {
+        imuMeasurementDeque_.pop_front();
+      }
+      lidarConsumerTimeNs_.store(safeTrim.toNSec(), std::memory_order_relaxed);
+      lidarMeasurementsReceived_.PopBefore(safeTrim, nullptr);
+      while (!gpsMeasurementsReceived_.Empty() &&
+             gpsMeasurementsReceived_.queue_.front().timeStamp < safeTrim) {
+        gpsMeasurementsReceived_.PopNonBlocking(&gpsMeasurement);
+      }
+      while (!depthMeasurementsReceived_.Empty() &&
+             depthMeasurementsReceived_.queue_.front().timeStamp < safeTrim) {
+        depthMeasurementsReceived_.PopNonBlocking(&depthMeasurement);
+      }
+    }
+
+    if (!ready) {
+      frameTiming.log(*multiFrame, "drt_init_collecting");
+      return true;
+    }
+
+    // Align secondary sensor queues to the first frame of the accepted initialization window.
+    const Time windowStartTime = initOut.frames.front()->timestamp();
+    const Time windowEndTime = initOut.frames.back()->timestamp();
+    lidarConsumerTimeNs_.store(windowStartTime.toNSec(), std::memory_order_relaxed);
+    lidarMeasurementsReceived_.PopBefore(windowStartTime, nullptr);
+    while (!gpsMeasurementsReceived_.Empty() &&
+           gpsMeasurementsReceived_.queue_.front().timeStamp < windowStartTime) {
+      gpsMeasurementsReceived_.PopNonBlocking(&gpsMeasurement);
+    }
+    while (!depthMeasurementsReceived_.Empty() &&
+           depthMeasurementsReceived_.queue_.front().timeStamp < windowStartTime) {
+      depthMeasurementsReceived_.PopNonBlocking(&depthMeasurement);
+    }
+
+    const bool committed = estimator_.initialiseFromWindow(
+        initOut.frames, initOut.isKeyframe, initOut.T_WS, initOut.speedAndBiases,
+        imuMeasurementDeque_, initOut.priorConfig, initOut.landmarks);
+    if (!committed) {
+      LOG(WARNING) << "[ThreadedSlam] Failed to commit DRT-l initialized window; resetting.";
+      viInitializer_->reset();
+      estimator_.clear();
+      frameTiming.log(*multiFrame, "drt_init_commit_failed");
+      return true;
+    }
+
+    frontend_.setInitialized(true);
+    const StateId latestId = estimator_.currentStateId();
+    lastOptimisedState_.T_WS = estimator_.pose(latestId);
+    const SpeedAndBias latestSb = estimator_.speedAndBias(latestId);
+    lastOptimisedState_.v_W = latestSb.head<3>();
+    lastOptimisedState_.b_g = latestSb.segment<3>(3);
+    lastOptimisedState_.b_a = latestSb.tail<3>();
+    lastOptimisedState_.id = latestId;
+    lastOptimisedState_.timestamp = estimator_.timestamp(latestId);
+    if (estimator_.numFrames() > 1) {
+      const StateId prevId(latestId.value() - 1);
+      preLastOptimisedState_.T_WS = estimator_.pose(prevId);
+      preLastOptimisedState_.id = prevId;
+      preLastOptimisedState_.timestamp = estimator_.timestamp(prevId);
+    }
+
+    // Prepare gyro sample at latest initialized frame and run publish/marginalise handoff.
+    Eigen::Vector3d gyr(0.0, 0.0, 0.0);
+    const auto rightImu = std::lower_bound(
+        imuMeasurementDeque_.cbegin(), imuMeasurementDeque_.cend(), windowEndTime,
+        [](const ImuMeasurement& sample, const Time& t) { return sample.timeStamp < t; });
+    if (rightImu != imuMeasurementDeque_.cend()) {
+      gyr = rightImu->measurement.gyroscopes;
+      if (rightImu->timeStamp > windowEndTime && rightImu != imuMeasurementDeque_.cbegin()) {
+        const auto& leftImu = *std::prev(rightImu);
+        const double weight = (windowEndTime - leftImu.timeStamp).toSec() /
+                              (rightImu->timeStamp - leftImu.timeStamp).toSec();
+        gyr = ((1.0 - weight) * leftImu.measurement.gyroscopes + weight * gyr).eval();
+      }
+    }
+
+    ImuMeasurementDeque frameImuMeasurements = imuMeasurementDeque_;
+    MultiFramePtr latestFrame = initOut.frames.back();
+    if (!independent) {
+      optimisationThread_ = std::thread(&ThreadedSlam::optimisePublishMarginalise,
+                                        this, latestFrame, gyr, std::move(frameImuMeasurements),
+                                        std::move(frameTiming));
+    } else {
+      optimisePublishMarginalise(latestFrame, gyr, std::move(frameImuMeasurements),
+                                 std::move(frameTiming));
+    }
+    return true;
+  }
 
   // start the matching
   Time matchingStart = Time::now();

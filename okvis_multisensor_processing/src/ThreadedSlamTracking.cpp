@@ -197,6 +197,19 @@ bool ThreadedSlam::processTrackingFrame() {
              && trackingImuMeasurements_[1].timeStamp < snapshot->state.timestamp) {
         trackingImuMeasurements_.pop_front();
       }
+    } else {
+      const uint64_t initTrimNs = initImuTrimTimeNs_.load(std::memory_order_relaxed);
+      if (initTrimNs > 0) {
+        Time trimBefore;
+        trimBefore.fromNSec(initTrimNs);
+        const Duration guard(kTrackingImuStartupHistory + 0.02);
+        const Time maxTrim = (imageTime > Time(0) + guard) ? (imageTime - guard) : Time(0);
+        if (trimBefore > maxTrim) trimBefore = maxTrim;
+        while (trackingImuMeasurements_.size() > 2
+               && trackingImuMeasurements_[1].timeStamp < trimBefore) {
+          trackingImuMeasurements_.pop_front();
+        }
+      }
     }
     for (const auto& sample : trackingImuMeasurements_) {
       imu.push_back(sample);
