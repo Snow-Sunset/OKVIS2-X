@@ -49,8 +49,18 @@ imu_parameters:
   use: true
   a_max: 176.0
   g_max: 7.8
-  sigma_g_c: 0.008
-  sigma_a_c: 0.02
+  sigma_g_c: 0.001
+  sigma_a_c: 0.01
+  adaptive_noise:
+    enabled: true
+    window_size: 8
+    warmup_frames: 10
+    min_tracking_quality: 0.35
+    min_visual_observations: 15
+    max_gyro_scale: 10.0
+    max_acc_scale: 10.0
+    ema_alpha_up: 0.35
+    ema_alpha_down: 0.05
   sigma_bg: 0.01
   sigma_ba: 0.01
   sigma_gw_c: 0.0002

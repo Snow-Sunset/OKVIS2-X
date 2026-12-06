@@ -553,8 +553,11 @@ StateId ViGraph::addStatesFixedInitial(
 }
 
 StateId ViGraph::addStatesPropagate(const Time &timestamp,
-                                     const ImuMeasurementDeque &imuMeasurements, bool isKeyframe)
+                                     const ImuMeasurementDeque &imuMeasurements, bool isKeyframe,
+                                     const ImuParameters* imuParametersOverride)
 {
+  const ImuParameters& effectiveImuParams =
+      imuParametersOverride ? *imuParametersOverride : imuParametersVec_.at(0);
   // propagate state
   State state;
   state.timestamp = timestamp;
@@ -563,9 +566,9 @@ StateId ViGraph::addStatesPropagate(const Time &timestamp,
   State & lastState = states_.rbegin()->second;
   kinematics::Transformation T_WS = lastState.pose->estimate();
   SpeedAndBias speedAndBias = lastState.speedAndBias->estimate();
-  if(imuParametersVec_.at(0).use) {
+  if(effectiveImuParams.use) {
     /*int n = */ceres::ImuError::propagation(imuMeasurements,
-                                         imuParametersVec_.at(0),
+                                         effectiveImuParams,
                                          T_WS,
                                          speedAndBias,
                                          lastState.timestamp,
@@ -593,7 +596,7 @@ StateId ViGraph::addStatesPropagate(const Time &timestamp,
 
   // create IMU link
   ImuLink imuLink;
-  if(imuParametersVec_.at(0).use) {
+  if(effectiveImuParams.use) {
     OKVIS_ASSERT_TRUE_DBG(Exception,
                           lastState.timestamp >= imuMeasurements.front().timeStamp,
                           "Cannot propagate IMU: " << lastState.timestamp << " >= "
@@ -602,7 +605,7 @@ StateId ViGraph::addStatesPropagate(const Time &timestamp,
                           timestamp <= imuMeasurements.back().timeStamp,
                           "Cannot propagate IMU: " << timestamp << " <= "
                                                    << imuMeasurements.back().timeStamp)
-    imuLink.errorTerm.reset(new ceres::ImuError(imuMeasurements, imuParametersVec_.at(0),
+    imuLink.errorTerm.reset(new ceres::ImuError(imuMeasurements, effectiveImuParams,
                                                 lastState.timestamp, timestamp));
   } else {
     imuLink.errorTerm.reset(new ceres::PseudoImuError(lastState.timestamp, timestamp));

@@ -469,7 +469,7 @@ void ImuError::syncFrom(const ImuError &other)
 }
 
 void ImuError::setImuParameters(const ImuParameters &imuParameters) {
-
+  std::lock_guard<std::mutex> lock(preintegrationMutex_);
   imuParameters_ = imuParameters;
 
   // adjust covariance/information etc.
@@ -1076,6 +1076,54 @@ bool ImuError::EvaluateWithSigmaGradientAndHessian(const double * const *paramet
     }
   }
 
+  return true;
+}
+
+bool ImuError::computeUnwhitenedResidualAndSensitivities(
+    const okvis::kinematics::Transformation& T_WS_0,
+    const okvis::SpeedAndBias& speedAndBiases_0,
+    const okvis::kinematics::Transformation& T_WS_1,
+    const okvis::SpeedAndBias& speedAndBiases_1,
+    Eigen::Matrix<double, 15, 1>& error,
+    std::array<Eigen::Matrix<double, 15, 15>, 4>& dPdsigma) const
+{
+  const double Delta_t = (t1_ - t0_).toSec();
+  if (!(Delta_t > 1.0e-6)) {
+    return false;
+  }
+
+  const Eigen::Matrix3d C_S0_W = T_WS_0.C().transpose();
+
+  std::lock_guard<std::mutex> lock(preintegrationMutex_);
+  if (redoCounter_ <= 0 || dPdsigma_.size() != 4) {
+    return false;
+  }
+
+  const Eigen::Matrix<double, 6, 1> Delta_b =
+      speedAndBiases_0.tail<6>() - speedAndBiases_ref_.tail<6>();
+  const Eigen::Vector3d g_W = imuParameters_.g * Eigen::Vector3d(0, 0, 6371009).normalized();
+  const Eigen::Vector3d delta_p_est_W =
+      T_WS_0.r() - T_WS_1.r() + speedAndBiases_0.head<3>() * Delta_t
+      - 0.5 * g_W * Delta_t * Delta_t;
+  const Eigen::Vector3d delta_v_est_W =
+      speedAndBiases_0.head<3>() - speedAndBiases_1.head<3>() - g_W * Delta_t;
+  const Eigen::Quaterniond Dq =
+      okvis::kinematics::deltaQ(-dalpha_db_g_ * Delta_b.head<3>()) * Delta_q_;
+
+  error.segment<3>(0) = C_S0_W * delta_p_est_W + acc_doubleintegral_
+      + dp_db_g_ * Delta_b.head<3>() - C_doubleintegral_ * Delta_b.tail<3>();
+  error.segment<3>(3) = 2.0 * (Dq * (T_WS_1.q().inverse() * T_WS_0.q())).vec();
+  error.segment<3>(6) = C_S0_W * delta_v_est_W + acc_integral_
+      + dv_db_g_ * Delta_b.head<3>() - C_integral_ * Delta_b.tail<3>();
+  error.tail<6>() = speedAndBiases_0.tail<6>() - speedAndBiases_1.tail<6>();
+
+  if (!error.allFinite()) {
+    return false;
+  }
+
+  for (size_t j = 0; j < 4; ++j) {
+    dPdsigma[j] = dPdsigma_.at(j);
+  }
   return true;
 }
 

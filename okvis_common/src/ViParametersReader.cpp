@@ -306,6 +306,57 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
   parseEntry(file["imu_parameters"], "s_a",
              viParameters_.imu.s_a);
 
+  // Optional adaptive IMU noise scaling settings (retain defaults when omitted).
+  const ImuParameters::AdaptiveNoiseParameters adaptiveDefaults{};
+  viParameters_.imu.adaptive_noise = adaptiveDefaults;
+  const auto imuNode = file["imu_parameters"];
+  if (!imuNode["adaptive_noise"].empty()) {
+    const auto anNode = imuNode["adaptive_noise"];
+    OKVIS_ASSERT_TRUE(Exception, anNode.isMap(),
+                      "imu_parameters: adaptive_noise must be a YAML map")
+    if (!anNode["enabled"].empty()) {
+      const auto node = anNode["enabled"];
+      OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                        "imu_parameters.adaptive_noise: enabled must be a boolean")
+      parseEntry(anNode, "enabled", viParameters_.imu.adaptive_noise.enabled);
+    }
+    if (!anNode["update_newest_factor"].empty()) {
+      const auto node = anNode["update_newest_factor"];
+      OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                        "imu_parameters.adaptive_noise: update_newest_factor must be a boolean")
+      parseEntry(anNode, "update_newest_factor",
+                 viParameters_.imu.adaptive_noise.update_newest_factor);
+    }
+    const auto readAnInt = [&](const char* name, int minVal, int& value) {
+      if (!anNode[name].empty()) parseEntry(anNode, name, value);
+      OKVIS_ASSERT_TRUE(Exception, value >= minVal,
+                        "imu_parameters.adaptive_noise: " << name << " must be >= " << minVal)
+    };
+    const auto readAnReal = [&](const char* name, double minVal, double maxVal, double& value) {
+      const auto node = anNode[name];
+      if (!node.empty()) {
+        OKVIS_ASSERT_TRUE(Exception, node.isReal() || node.isInt(),
+                          "imu_parameters.adaptive_noise: " << name << " must be numeric")
+        value = double(node);
+      }
+      OKVIS_ASSERT_TRUE(Exception, std::isfinite(value) && value >= minVal && value <= maxVal,
+                        "imu_parameters.adaptive_noise: " << name << " out of range ["
+                        << minVal << ", " << maxVal << "]")
+    };
+    readAnInt("window_size", 1, viParameters_.imu.adaptive_noise.window_size);
+    readAnInt("warmup_frames", 0, viParameters_.imu.adaptive_noise.warmup_frames);
+    readAnInt("min_visual_observations", 0,
+              viParameters_.imu.adaptive_noise.min_visual_observations);
+    readAnReal("min_tracking_quality", 0.0, 1.0,
+               viParameters_.imu.adaptive_noise.min_tracking_quality);
+    readAnReal("max_gyro_scale", 1.0, 100.0, viParameters_.imu.adaptive_noise.max_gyro_scale);
+    readAnReal("max_acc_scale", 1.0, 100.0, viParameters_.imu.adaptive_noise.max_acc_scale);
+    readAnReal("ema_alpha_up", 1.0e-4, 1.0, viParameters_.imu.adaptive_noise.ema_alpha_up);
+    readAnReal("ema_alpha_down", 1.0e-4, 1.0, viParameters_.imu.adaptive_noise.ema_alpha_down);
+    readAnReal("max_edge_nis", 1.0, 1.0e6, viParameters_.imu.adaptive_noise.max_edge_nis);
+    readAnReal("nis_deadband", 0.0, 5.0, viParameters_.imu.adaptive_noise.nis_deadband);
+  }
+
   // Parameters for detection etc.
   parseEntry(file["frontend_parameters"], "detection_threshold",
              viParameters_.frontend.detection_threshold);

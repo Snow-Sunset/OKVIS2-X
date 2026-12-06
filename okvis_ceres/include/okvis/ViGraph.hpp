@@ -165,10 +165,12 @@ class ViGraph
    * @param timestamp The state's corresponding timestamp.
    * @param imuMeasurements IMU measurements to be used for propagation.
    * @param isKeyframe Add state as keyframe?
+   * @param imuParametersOverride Optional override IMU parameters for this link (defaults to calibrated imuParametersVec_[0]).
    * @return The state ID of the created state.
    */
   StateId addStatesPropagate(const Time& timestamp, const ImuMeasurementDeque & imuMeasurements,
-                             bool isKeyframe);
+                             bool isKeyframe,
+                             const ImuParameters* imuParametersOverride = nullptr);
   /**
    * @brief Add a new state from an other ViGraph object.
    * @param stateId The state ID to be used in other (and which will be created).

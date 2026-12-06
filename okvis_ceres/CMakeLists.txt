@@ -13,6 +13,7 @@ find_package(GeographicLib REQUIRED)
 
 set(LIB_NAME okvis_ceres)
 add_library(${LIB_NAME}
+  include/okvis/AdaptiveImuNoiseEstimator.hpp
   include/okvis/Component.hpp
   include/okvis/PseudoInverse.hpp
   include/okvis/ViGraph.hpp
@@ -42,6 +43,7 @@ add_library(${LIB_NAME}
   include/okvis/ceres/implementation/ReprojectionError.hpp
   include/okvis/ceres/ode/ode.hpp
   include/okvis/ceres/DepthError.hpp
+  src/AdaptiveImuNoiseEstimator.cpp
   src/CeresIterationCallback.cpp
   src/ErrorInterface.cpp
   src/GpsErrorAsynchronous.cpp
@@ -126,6 +128,9 @@ if(BUILD_TESTS OR BUILD_POINT_TO_PLANE_TESTS)
   add_executable(okvis_drt_init_test test/TestDrtInitialization.cpp)
   target_link_libraries(okvis_drt_init_test PRIVATE okvis::Ceres)
   add_test(NAME okvis_drt_init COMMAND okvis_drt_init_test)
+  add_executable(okvis_adaptive_imu_noise_test test/TestAdaptiveImuNoise.cpp)
+  target_link_libraries(okvis_adaptive_imu_noise_test PRIVATE okvis::Ceres)
+  add_test(NAME okvis_adaptive_imu_noise COMMAND okvis_adaptive_imu_noise_test)
 endif()
 
 if(BUILD_TESTS)

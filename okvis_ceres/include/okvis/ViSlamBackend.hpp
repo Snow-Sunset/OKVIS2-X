@@ -23,6 +23,7 @@
 #include <atomic>
 #include <optional>
 
+#include <okvis/AdaptiveImuNoiseEstimator.hpp>
 #include <okvis/PlaneMap.hpp>
 #include <okvis/ViGraphEstimator.hpp>
 #include <okvis/init/ShortWindowViRefiner.hpp>
@@ -743,6 +744,16 @@ class ViSlamBackend //: public VioBackendInterface
   /// \param csvFilePrefix File Prefix vor csv files
   void writeLidarDebugStatisticsCsv(const std::string& csvFilePrefix);
 
+  /// \brief Latest online adaptive IMU noise diagnostics snapshot.
+  const AdaptiveImuNoiseEstimator::Diagnostics& adaptiveImuNoiseDiagnostics() const {
+    return adaptiveImuNoise_.diagnostics();
+  }
+
+  /// \brief Current effective IMU parameters (baseline if adaptive noise is disabled).
+  const ImuParameters& effectiveImuParameters() const {
+    return adaptiveImuNoise_.effectiveImuParameters();
+  }
+
 private:
 
   /// \brief Convert to pose graph edges via MST creation.
@@ -824,9 +835,12 @@ private:
     Time timestamp; ///< Timestamp.
     StateId id; ///< State ID.
     ImuMeasurementDeque imuMeasurements; ///< IMU measurements leading up to it.
+    bool hasImuParametersOverride = false; ///< Whether imuParametersOverride is active.
+    ImuParameters imuParametersOverride{}; ///< Effective IMU parameters captured at state creation.
   };
 
   AlignedVector<AddStatesBacklog> addStatesBacklog_; ///< Backlog of states to add to fullGraph_.
+  AdaptiveImuNoiseEstimator adaptiveImuNoise_; ///< Online Block-NIS adaptive IMU noise estimator.
   std::map<StateId, StateId> eliminateStates_; ///< States eliminated in realtimeGraph_.
   std::set<StateId> touchedStates_; ///< States modified in realtimeGraph_.
   std::set<LandmarkId> touchedLandmarks_; ///< Landmarks modified in realtimeGraph_.

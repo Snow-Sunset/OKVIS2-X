@@ -19,6 +19,7 @@
 #ifndef INCLUDE_OKVIS_CERES_IMUERROR_HPP_
 #define INCLUDE_OKVIS_CERES_IMUERROR_HPP_
 
+#include <array>
 #include <vector>
 #include <mutex>
 #include <atomic>
@@ -257,6 +258,25 @@ class ImuError :
    */
   bool EvaluateWithSigmaGradientAndHessian(double const* const* parameters,
                                             double* cost, double* gradient, double* hessian) const;
+
+  /**
+   * @brief Compute the unwhitened 15-D IMU residual and copy the 4 cached covariance sensitivity
+   *        matrices dP/d(sigma_j^2) without triggering re-preintegration or mutating state.
+   * @param[in] T_WS_0 Pose at t0.
+   * @param[in] speedAndBiases_0 Speed and biases at t0.
+   * @param[in] T_WS_1 Pose at t1.
+   * @param[in] speedAndBiases_1 Speed and biases at t1.
+   * @param[out] error Unwhitened residual [dp(3), dtheta(3), dv(3), dbg(3), dba(3)].
+   * @param[out] dPdsigma Sensitivity matrices for [sigma_g_c^2, sigma_a_c^2, sigma_gw_c^2, sigma_aw_c^2].
+   * @return True if preintegration and sensitivities are available and valid.
+   */
+  bool computeUnwhitenedResidualAndSensitivities(
+      const okvis::kinematics::Transformation& T_WS_0,
+      const okvis::SpeedAndBias& speedAndBiases_0,
+      const okvis::kinematics::Transformation& T_WS_1,
+      const okvis::SpeedAndBias& speedAndBiases_1,
+      Eigen::Matrix<double, 15, 1>& error,
+      std::array<Eigen::Matrix<double, 15, 15>, 4>& dPdsigma) const;
 
   /// @brief Return parameter block type as string
   virtual std::string typeInfo() const override final {

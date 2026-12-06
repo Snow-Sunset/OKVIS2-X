@@ -102,6 +102,29 @@ struct ImuParameters{
   Eigen::Vector3d a0;  ///< Mean of the prior accelerometer bias.
   double g;  ///< Earth acceleration.
   Eigen::Vector3d s_a; ///< Scale factor for accelerometer measurements
+
+  /**
+   * @brief Sliding-window Block-NIS adaptive IMU noise scaling parameters.
+   *
+   * Keeps calibrated (sigma_g_c, sigma_a_c) as lower bounds and never scales bias random walks
+   * (sigma_gw_c, sigma_aw_c). Disabled by default for backwards compatibility.
+   */
+  struct AdaptiveNoiseParameters {
+    bool enabled = false; ///< Enable online adaptive IMU noise scaling.
+    int window_size = 8; ///< Number of recent active IMU links averaged per update.
+    int warmup_frames = 10; ///< Post-initialization optimizations before adaptation activates.
+    double min_tracking_quality = 0.35; ///< Minimum visual tracking quality to allow inflation.
+    int min_visual_observations = 15; ///< Minimum visual observations on newest frame to inflate.
+    double max_gyro_scale = 5.0; ///< Upper bound on sigma_g_c multiplier (>= 1.0).
+    double max_acc_scale = 5.0; ///< Upper bound on sigma_a_c multiplier (>= 1.0).
+    double ema_alpha_up = 0.35; ///< Fast-attack EMA coefficient when target scale increases.
+    double ema_alpha_down = 0.05; ///< Slow-decay EMA coefficient when target scale decreases.
+    double max_edge_nis = 50.0; ///< Winsorization upper cap on single-edge normalized NIS.
+    double nis_deadband = 0.25; ///< Nominal deadband above 1.0 to avoid jitter on calibrated noise.
+    bool update_newest_factor = false; ///< Also refresh newest un-marginalized IMU edge in realtime graph.
+  };
+
+  AdaptiveNoiseParameters adaptive_noise; ///< Optional online adaptive IMU noise settings.
 };
 
 /**

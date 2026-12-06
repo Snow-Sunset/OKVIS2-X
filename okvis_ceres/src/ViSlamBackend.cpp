@@ -153,6 +153,7 @@ int ViSlamBackend::addCamera(const CameraParameters &cameraParameters)
 
 int ViSlamBackend::addImu(const ImuParameters &imuParameters)
 {
+  adaptiveImuNoise_.configure(imuParameters);
   fullGraph_.addImu(imuParameters);
   return realtimeGraph_.addImu(imuParameters);
 }
@@ -301,8 +302,10 @@ bool ViSlamBackend::addStates(MultiFramePtr multiFrame, const ImuMeasurementDequ
     imuFrames_.insert(id);
     return (id.value()==1 && id.isInitialised());
   } else {
+    const ImuParameters* imuOverride =
+        adaptiveImuNoise_.isEnabled() ? &adaptiveImuNoise_.effectiveImuParameters() : nullptr;
     const StateId id = realtimeGraph_.addStatesPropagate(multiFrame->timestamp(), imuMeasurements,
-                                                         asKeyframe);
+                                                         asKeyframe, imuOverride);
     // obtain potentially optimised extrinsics
     for (size_t i = 0; i < multiFrame->numFrames(); ++i) {
       if (realtimeGraph_.cameraParametersVec_.at(i).online_calibration.do_extrinsics) {
@@ -314,11 +317,20 @@ bool ViSlamBackend::addStates(MultiFramePtr multiFrame, const ImuMeasurementDequ
     multiFrame->setId(id.value());
 
     if(isLoopClosing_ || isLoopClosureAvailable_) {
-      addStatesBacklog_.push_back(AddStatesBacklog{multiFrame->timestamp(), id, imuMeasurements});
+      AddStatesBacklog backlogEntry;
+      backlogEntry.timestamp = multiFrame->timestamp();
+      backlogEntry.id = id;
+      backlogEntry.imuMeasurements = imuMeasurements;
+      if (imuOverride) {
+        backlogEntry.hasImuParametersOverride = true;
+        backlogEntry.imuParametersOverride = *imuOverride;
+      }
+      addStatesBacklog_.push_back(std::move(backlogEntry));
       touchedStates_.insert(id);
     } else {
       // safe to add to the full graph
-      fullGraph_.addStatesPropagate(multiFrame->timestamp(), imuMeasurements, asKeyframe);
+      fullGraph_.addStatesPropagate(multiFrame->timestamp(), imuMeasurements, asKeyframe,
+                                    imuOverride);
     }
 
     multiFrames_[id] = multiFrame;
@@ -1325,6 +1337,70 @@ void ViSlamBackend::optimiseRealtimeGraph(
     realtimeGraph_.updateLandmarks();
   }
 
+  // Online Block-NIS adaptive IMU noise update (post-initialization realtime solves only).
+  if (!onlyNewestState && isInitialised && adaptiveImuNoise_.isEnabled()
+      && realtimeGraph_.states_.size() >= 2) {
+    const int maxEdges = adaptiveImuNoise_.windowSize();
+    std::vector<AdaptiveImuNoiseEstimator::EdgeSample,
+                Eigen::aligned_allocator<AdaptiveImuNoiseEstimator::EdgeSample>> samples;
+    samples.reserve(static_cast<size_t>(maxEdges));
+
+    std::shared_ptr<ceres::ImuError> newestImuError;
+    auto riter = realtimeGraph_.states_.rbegin();
+    const StateId newestId = riter->first;
+    const int newestVisualObs = static_cast<int>(riter->second.observations.size());
+    const double quality = trackingQuality(newestId);
+
+    for (; riter != realtimeGraph_.states_.rend()
+           && static_cast<int>(samples.size()) < maxEdges; ++riter) {
+      auto prevIter = std::next(riter);
+      if (prevIter == realtimeGraph_.states_.rend()) {
+        break;
+      }
+      const auto& s1 = riter->second;
+      const auto& s0 = prevIter->second;
+      if (s0.pose->fixed() && s0.speedAndBias->fixed()
+          && s1.pose->fixed() && s1.speedAndBias->fixed()) {
+        break;
+      }
+      auto imuError = std::dynamic_pointer_cast<ceres::ImuError>(s1.previousImuLink.errorTerm);
+      if (!imuError) {
+        continue;
+      }
+      if (std::abs((imuError->t0() - s0.timestamp).toSec()) > 1.0e-4 ||
+          std::abs((imuError->t1() - s1.timestamp).toSec()) > 1.0e-4) {
+        continue;
+      }
+      AdaptiveImuNoiseEstimator::EdgeSample sample;
+      if (imuError->computeUnwhitenedResidualAndSensitivities(
+              s0.pose->estimate(), s0.speedAndBias->estimate(),
+              s1.pose->estimate(), s1.speedAndBias->estimate(),
+              sample.error, sample.dPdsigma)) {
+        if (!newestImuError) {
+          newestImuError = imuError;
+        }
+        samples.push_back(std::move(sample));
+      }
+    }
+
+    const auto diag = adaptiveImuNoise_.update(samples, quality, newestVisualObs);
+    if (adaptiveImuNoise_.updateNewestFactor() && newestImuError && !diag.warmupActive) {
+      newestImuError->setImuParameters(adaptiveImuNoise_.effectiveImuParameters());
+    }
+    LOG_EVERY_N(INFO, 50)
+        << "Adaptive IMU noise: alpha_g=" << diag.alphaGyro
+        << " alpha_a=" << diag.alphaAcc
+        << " | sigma_g=" << adaptiveImuNoise_.effectiveImuParameters().sigma_g_c
+        << " sigma_a=" << adaptiveImuNoise_.effectiveImuParameters().sigma_a_c
+        << " | nis_g=" << diag.meanNisGyro
+        << " nis_a=" << diag.meanNisAcc
+        << " | edges=" << diag.usedEdges
+        << " quality=" << diag.trackingQuality
+        << " obs=" << diag.visualObservations
+        << " warmup=" << (diag.warmupActive ? 1 : 0)
+        << " gated=" << (diag.visuallyGated ? 1 : 0);
+  }
+
   // also copy states to observationless and fullGraph (if possible)
   for (auto id : updatedStatesLoopClosureAttempt_) {
     updatedStates.push_back(id); // remember that these were also updated (from initialisation)
@@ -2030,7 +2106,10 @@ bool ViSlamBackend::synchroniseRealtimeAndFullGraph(std::vector<StateId> &update
         asKeyframe = true;
       }
     }
-    fullGraph_.addStatesPropagate(addState.timestamp, addState.imuMeasurements, asKeyframe);
+    const ImuParameters* backlogImuOverride =
+        addState.hasImuParametersOverride ? &addState.imuParametersOverride : nullptr;
+    fullGraph_.addStatesPropagate(addState.timestamp, addState.imuMeasurements, asKeyframe,
+                                  backlogImuOverride);
     kinematics::Transformation T_WS;
     SpeedAndBias speedAndBias;
     if(!existsInRealtimeGraph) {
@@ -3312,6 +3391,7 @@ void ViSlamBackend::clear()
   components_.resize(1);
 
   addStatesBacklog_.clear(); // Backlog of states to add to fullGraph_.
+  adaptiveImuNoise_.reset();
   eliminateStates_.clear(); // States eliminated in realtimeGraph_.
   touchedStates_.clear(); // States modified in realtimeGraph_.
   touchedLandmarks_.clear(); // Landmarks modified in realtimeGraph_.
