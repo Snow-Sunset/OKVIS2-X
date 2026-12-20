@@ -1,0 +1,79 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Plane: XY
+      Cell Size: 1
+      Plane Cell Count: 30
+      Reference Frame: okvis_carla_grid_origin
+    - Class: rviz_default_plugins/Path
+      Name: Optimized trajectory
+      Enabled: true
+      Color: 50; 235; 135
+      Line Style: Billboards
+      Line Width: 0.09
+      Topic:
+        Value: /okvis/okvis_path
+    - Class: rviz_default_plugins/Odometry
+      Name: Vehicle pose
+      Enabled: true
+      Keep: 1
+      Shape:
+        Value: Axes
+        Axes Length: 0.8
+        Axes Radius: 0.04
+      Topic:
+        Value: /okvis/okvis_frontend_odometry
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Visual landmarks
+      Enabled: true
+      Color: 255; 181; 72
+      Color Transformer: FlatColor
+      Size (Pixels): 3
+      Style: Points
+      Topic:
+        Value: /okvis/okvis_points_matched
+    - Class: rviz_default_plugins/Image
+      Name: Left camera
+      Enabled: true
+      Topic:
+        Reliability Policy: Best Effort
+        Value: /slam/left/image_raw
+    - Class: rviz_default_plugins/Image
+      Name: Right camera
+      Enabled: true
+      Topic:
+        Reliability Policy: Best Effort
+        Value: /slam/right/image_raw
+  Enabled: true
+  Global Options:
+    Background Color: 30; 33; 38
+    Fixed Frame: world
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/FocusCamera
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 18
+      Focal Point:
+        X: 4
+        Y: 0
+        Z: 0
+      Pitch: 0.65
+      Target Frame: <Fixed Frame>
+      Yaw: 3.8
+Window Geometry:
+  Height: 900
+  Width: 1400

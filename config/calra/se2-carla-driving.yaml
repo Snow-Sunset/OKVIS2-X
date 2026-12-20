@@ -1,0 +1,41 @@
+%YAML:1.2
+---
+# The online OKVIS2-X node reads this file at startup.
+# Stereo + IMU SLAM uses the sparse visual map and loop closure.
+general:
+  results_directory: "/tmp"
+  write_mesh_output: false
+  sensor_measurement_downsampling: 1
+  depth_image_resolution_downsampling: 2
+  submap_kf_threshold: 5
+  submap_overlap_ratio: 0.4
+  submap_min_frames: 40
+  near_plane: 0.4
+  far_plane: 30.0
+  use_map_to_map_factors: false
+  use_map_to_live_factors: false
+  use_point_to_plane_factors: false
+  lidar_plane_only: false
+  build_lidar_pointcloud_map: false
+  lidar_spool_enabled: false
+  pointcloud_persistent_chunks: false
+
+map:
+  dim: [51.2, 51.2, 51.2]
+  res: 0.1
+
+data:
+  surface_boundary: 0
+  min_occupancy: -100
+  max_occupancy: 100
+  log_odd_min: -5.015
+  log_odd_max: 5.015
+  fs_integr_scale: 1
+  const_surface_thickness: false
+  uncertainty_model: linear
+  tau_min_factor: 3
+  tau_max_factor: 12
+  k_tau: 0.03
+  sigma_min_factor: 1
+  sigma_max_factor: 3
+  k_sigma: 0.05

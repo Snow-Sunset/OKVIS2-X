@@ -1,0 +1,23 @@
+<launch>
+    <arg name="csv_path" default="/tmp/"/>
+    <set_env name="OMP_NUM_THREADS" value="2"/>
+
+    <node pkg="okvis" exec="okvis2x_node_subscriber" name="okvis_carla" namespace="okvis" output="screen" on_exit="shutdown">
+        <param name="config_filename" value="$(dirname)/okvis2-carla-driving.yaml"/>
+        <param name="se_config_filename" value="$(dirname)/se2-carla-driving.yaml"/>
+        <param name="csv_path" value="$(var csv_path)"/>
+        <param name="image_transport" value="raw"/>
+        <param name="use_sim_time" value="true"/>
+        <remap from="/okvis/cam0/image_raw" to="/slam/left/image_raw"/>
+        <remap from="/okvis/cam1/image_raw" to="/slam/right/image_raw"/>
+        <remap from="/okvis/imu0" to="/slam/imu"/>
+    </node>
+
+    <!-- The stereo estimator publishes world-frame messages without broadcasting world in TF. -->
+    <node pkg="tf2_ros" exec="static_transform_publisher" name="okvis_carla_grid_origin"
+          args="--frame-id world --child-frame-id okvis_carla_grid_origin"/>
+
+    <node pkg="rviz2" exec="rviz2" name="okvis_carla_rviz" args="-d $(dirname)/okvis2-carla.rviz" output="screen" on_exit="shutdown">
+        <param name="use_sim_time" value="true"/>
+    </node>
+</launch>
