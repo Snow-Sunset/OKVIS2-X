@@ -42,7 +42,7 @@ class FrameTimings {
   }
 
   void logHfNetFeatures(std::uint64_t timestampNs, std::size_t camera,
-                        bool prefetched, TimePoint startedAt) const;
+                        bool prefetched, TimePoint startedAt, bool superPoint = false) const;
   void logBriskFeatures(std::uint64_t timestampNs, std::size_t camera,
                         TimePoint startedAt, const FrameTimings& stereo) const;
   void logIndependentFrontend(std::uint64_t timestampNs, std::uint64_t trackingId,

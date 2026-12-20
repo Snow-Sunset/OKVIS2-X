@@ -4,6 +4,10 @@
 #include <okvis/TemporalMatching.hpp>
 #include <okvis/cameras/PinholeCamera.hpp>
 #include <okvis/cameras/RadialTangentialDistortion.hpp>
+#include "../src/MonocularTriangulation.hpp"
+#include "../src/MonocularDepth.hpp"
+#include "../src/LightGlueMatcher.hpp"
+#include "../src/LightGlueRefinement.hpp"
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <iostream>
@@ -71,6 +75,80 @@ okvis::cameras::NCameraSystem stereoCameraSystem() {
       Eigen::Vector3d(0.12, 0.0, 0.0), Eigen::Quaterniond::Identity()), right,
       okvis::cameras::NCameraSystem::RadialTangential, true, type);
   return cameras;
+}
+
+void lightGlueChecks() {
+  // Model output is padded. The real assignment block may have a larger row stride.
+  cv::Mat padded(5, 5, CV_32F, cv::Scalar(1));
+  cv::Mat valid = padded(cv::Rect(0, 0, 3, 4));
+  const cv::Mat scores = (cv::Mat_<float>(4, 3) <<
+      .15f, .90f, .01f, .05f, .70f, .01f, .95f, .01f, .05f, .01f, .02f, .10f);
+  scores.copyTo(valid);
+  auto matches = okvis::mutualAssignments(valid, .10f);
+  check(matches.size() == 2 && matches[0].queryIdx == 0 && matches[0].trainIdx == 1 &&
+        matches[1].queryIdx == 2 && matches[1].trainIdx == 0,
+        "LightGlue must reject padding, non-mutual matches and low confidence");
+  check(okvis::mutualAssignments(cv::Mat(), .1f).empty(), "Unexpected empty-frame match");
+  check(std::abs(okvis::descriptorMatchThreshold(60., .7, true) - .49) < 1.e-12 &&
+        okvis::descriptorMatchThreshold(60., .7, false) == 60., "Wrong descriptor metric");
+  std::vector<double> errors(19, 1.);
+  check(okvis::temporalPredictionGate(errors, 70.) == 70., "Too few landmarks tightened the gate");
+  errors.push_back(60.);
+  check(okvis::temporalPredictionGate(errors, 70.) == 6., "Single outlier widened the gate");
+  check(okvis::temporalPredictionGate(std::vector<double>(20, 2.5), 70.) == 10.,
+        "Projection error did not adapt the gate");
+  check(okvis::temporalPredictionGate(std::vector<double>(20, 8.), 70.) == 70.,
+        "Poor IMU prediction disabled visual recovery");
+}
+
+void lightGlueRefinementChecks() {
+  okvis::FrontendParameters params{};
+  params.lightglue_lk_pixel_sigma = .8;
+  const auto previous = texture({320, 240});
+  const auto current = translated(previous, 3., -2.);
+  const std::vector<cv::KeyPoint> old{{60.f, 80.f, 8.f}, {210.f, 170.f, 8.f}};
+  const std::vector<cv::KeyPoint> raw{{212.4f, 168.5f, 8.f}, {120.f, 100.f, 8.f},
+                                      {63.5f, 77.6f, 8.f}};
+  const std::vector<okvis::HfNetMatch> matches{{0, 2, .1f}, {1, 0, .1f}, {-1, 1, 0.f}};
+  std::vector<okvis::FeatureTrack> tracks{{5, 3}, {6, 1}, {7, 8}};
+  for (auto& track : tracks) track.pixelSigma = 1.5;
+  auto measured = raw;
+  check(okvis::refineLightGlueMatches(previous, current, old, matches, params, measured, tracks) == 2,
+        "Failed to refine two permuted LightGlue assignments");
+  check(cv::norm(measured[0].pt - cv::Point2f(213, 168)) < .1 &&
+        cv::norm(measured[2].pt - cv::Point2f(63, 78)) < .1 &&
+        measured[1].pt == raw[1].pt && measured[0].size == 8.f &&
+        tracks[0].id == 5 && tracks[2].length == 8, "Refinement changed point/track alignment");
+  check(tracks[0].pixelSigma == .8 && tracks[1].pixelSigma == 1.5 &&
+        std::abs(tracks[2].reprojectionInformation(8.) - 1.5625) < 1.e-12 &&
+        okvis::FeatureTrack{}.reprojectionInformation(16.) == .25,
+        "Reprojection noise changed detector-scale semantics");
+  measured = raw;
+  for (auto& track : tracks) track.pixelSigma = 1.5;
+  params.lightglue_lk_max_correction = .1;
+  check(okvis::refineLightGlueMatches(previous, current, old, matches, params, measured, tracks) == 0,
+        "Excessive correction accepted");
+  params.lightglue_lk_max_correction = 2.;
+  const cv::Mat blank = cv::Mat::zeros(previous.size(), CV_8U);
+  check(okvis::refineLightGlueMatches(blank, blank, old, matches, params, measured, tracks) == 0,
+        "Untextured LK patch accepted");
+  for (size_t i = 0; i < raw.size(); ++i)
+    check(raw[i].pt == measured[i].pt && tracks[i].pixelSigma == 1.5,
+          "Failed refinement must preserve the original detection and uncertainty");
+}
+
+void hfNetTrackingChecks(const okvis::cameras::NCameraSystem& cameras) {
+  auto params = parameters(cameras);
+  okvis::TemporalFeatureTracker tracker(params.frontend);
+  // A blank image cannot support LK. Only the permuted, normalized descriptor rows match.
+  const cv::Mat image = cv::Mat::zeros(480, 640, CV_8U);
+  std::vector<cv::KeyPoint> points{{100.f, 90.f, 8.f}, {120.f, 90.f, 8.f}};
+  cv::Mat descriptors = cv::Mat::eye(2, 256, CV_32F);
+  const auto first = tracker.trackByDescriptors(image, okvis::Time(1.), points, descriptors, .7);
+  cv::flip(descriptors, descriptors, 0);
+  const auto next = tracker.trackByDescriptors(image, okvis::Time(1.1), points, descriptors, .7);
+  check(next.size() == 2 && next[0].id == first[1].id && next[1].id == first[0].id &&
+        next[0].length == 2 && next[1].length == 2, "HFNet descriptor match lost track identity");
 }
 
 void imageTrackingChecks(const okvis::cameras::NCameraSystem& cameras, const std::string& resources) {
@@ -160,6 +238,47 @@ okvis::MultiFramePtr geometryFrame(const okvis::cameras::NCameraSystem& cameras,
   return frame;
 }
 
+void floatMapRecoveryChecks(const okvis::cameras::NCameraSystem& cameras,
+                            const std::string& resources) {
+  // Identical geometric correspondences. Half of the new descriptors are
+  // orthogonal to the entire map and must fail even on the correct epipolar line.
+  const auto params = parameters(cameras);
+  okvis::Frontend frontend(1, resources);
+  frontend.configureTemporalTracking(params.frontend);
+  okvis::ViSlamBackend backend;
+  backend.addCamera(params.camera);
+  backend.addImu(params.imu);
+  auto first = geometryFrame(cameras, 1., 0., 1, false);
+  auto next = geometryFrame(cameras, 1.1, .25, 1, false);
+  first->resetDescriptors(0, cv::Mat::eye(48, 256, CV_32F));
+  cv::Mat descriptors = cv::Mat::eye(48, 256, CV_32F);
+  for (int i = 24; i < 48; ++i) {
+    descriptors.at<float>(i, i) = 0.f;
+    descriptors.at<float>(i, i + 48) = 1.f;
+  }
+  next->resetDescriptors(0, descriptors);
+  check(backend.addStates(first, {}, true), "Cannot initialise float descriptor fixture");
+  backend.setPose(okvis::StateId(first->id()), okvis::kinematics::Transformation::Identity());
+  for (int i = 0; i < 48; ++i) {
+    const Eigen::Vector4d point((i % 8 - 3.5) * .4, (i / 8 - 2.5) * .4, 3.5 + (i % 5) * .13, 1.);
+    const auto id = backend.addLandmark(point, false);
+    first->setLandmarkId(0, i, id.value());
+    backend.addObservation<Camera>(id, okvis::StateId(first->id()), 0, i);
+  }
+  check(backend.addStates(next, {}, true), "Cannot add float descriptor test frame");
+  backend.setPose(okvis::StateId(next->id()), okvis::kinematics::Transformation(
+      Eigen::Vector3d(.25, 0., 0.), Eigen::Quaterniond::Identity()));
+  bool keyframe = false;
+  frontend.dataAssociationAndInitialization(backend, params, next, true, &keyframe);
+  for (size_t i = 0; i < 48; ++i) {
+    if (i < 24)
+      check(next->landmarkId(0, i) && next->landmarkId(0, i) == first->landmarkId(0, i),
+            "Valid immature float match lost");
+    else
+      check(!next->landmarkId(0, i), "Immature map match bypassed the squared L2 gate");
+  }
+}
+
 void geometryChecks(const okvis::cameras::NCameraSystem& cameras, const std::string& resources) {
   const auto params = parameters(cameras);
   auto a = geometryFrame(cameras, 1, 0, 1, false);
@@ -246,6 +365,187 @@ void geometryChecks(const okvis::cameras::NCameraSystem& cameras, const std::str
   check(linked >= 30, "Backend mature track association depended on BRISK descriptors");
 }
 
+void monocularSolverChecks() {
+  using okvis::triangulation::triangulateMonocular;
+  const auto camera = std::static_pointer_cast<Camera>(Camera::createTestObject());
+  okvis::triangulation::MonocularTrack track;
+  const Eigen::Vector3d target(.1, -.2, 4.);
+  auto add = [&](double x, double du, bool rotationOnly) {
+    const Eigen::Vector3d center(x, 0, 0);
+    Eigen::Vector2d pixel;
+    check(camera->project(target - center, &pixel) == okvis::cameras::ProjectionStatus::Successful,
+          "Cannot project synthetic point");
+    pixel.x() += du;
+    Eigen::Vector3d ray;
+    check(camera->backProject(pixel, &ray), "Cannot back-project synthetic pixel");
+    track.views.push_back({{track.views.size() + 1, 0, 0}, camera, center,
+        Eigen::Matrix3d::Identity(), ray.normalized(), pixel, 1., camera->focalLengthU(), rotationOnly});
+  };
+  Eigen::Vector4d point;
+  std::vector<size_t> inliers;
+  add(0., 0., false);
+  add(.4, 0., true);
+  check(!triangulateMonocular(track, point, inliers), "Rotation-only match supplied depth");
+  track.views[1].rotationOnly = false;
+  check(triangulateMonocular(track, point, inliers) && inliers.size() == 2
+        && (point.head<3>() - target).norm() < 1.e-4, "Valid two-view fallback failed");
+  const auto seed = point.head<3>().eval();
+  add(.2, 1., false);
+  // An epipolar outlier with the largest apparent parallax must lose to the consensus.
+  add(.6, -25., false);
+  check(triangulateMonocular(track, point, inliers) && inliers == std::vector<size_t>({0, 1, 2}),
+        "High-parallax outlier replaced the consistent seed");
+  const auto cost = [&](const Eigen::Vector3d& p) {
+    double sum = 0.;
+    for (const auto i : inliers) {
+      const auto& view = track.views[i];
+      Eigen::Vector2d pixel;
+      check(camera->project(p - view.center, &pixel) == okvis::cameras::ProjectionStatus::Successful,
+            "Refinement left the image");
+      sum += (pixel - view.pixel).squaredNorm();
+    }
+    return sum;
+  };
+  check(cost(point.head<3>()) < cost(seed) - .1, "Multiview refinement did not reduce error");
+  track.conflicting = true;
+  check(!triangulateMonocular(track, point, inliers) && inliers.empty(),
+        "Contradictory landmark bindings produced a point");
+  track.conflicting = false;
+  track.views.erase(track.views.begin() + 2);
+  check(!triangulateMonocular(track, point, inliers), "Tied historical support produced a point");
+  using okvis::triangulation::seedFromInverseDepth;
+  using okvis::triangulation::DepthUse;
+  check(seedFromInverseDepth(track, .25, point, inliers) == DepthUse::Reject, "Depth bypassed conflicting geometry");
+  track.views.resize(1);
+  add(.03, 0., false);
+  check(!triangulateMonocular(track, point, inliers)
+        && seedFromInverseDepth(track, .25, point, inliers) == DepthUse::Seed
+        && (point.head<3>() - target).norm() < .001 && inliers.size() == 2,
+        "Cannot initialise a low-parallax point with consistent camera-Z depth");
+  check(seedFromInverseDepth(track, 1., point, inliers) == DepthUse::Reject, "Inconsistent learned depth entered the graph");
+  track.views[1].rotationOnly = true;
+  check(seedFromInverseDepth(track, .25, point, inliers) == DepthUse::PredictOnly
+        && inliers.empty(), "Network depth bypassed a rotation-only pair");
+  track.views.resize(1);
+  add(0., 0., true);
+  auto& rotated = track.views.back();
+  rotated.R_CW = Eigen::AngleAxisd(.12, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const Eigen::Vector3d rotatedTarget = rotated.R_CW * target;
+  check(camera->project(rotatedTarget, &rotated.pixel) == okvis::cameras::ProjectionStatus::Successful
+        && (rotated.pixel - track.views.front().pixel).norm() > 10.,
+        "Rotation test did not move the pixel");
+  check(!triangulateMonocular(track, point, inliers)
+        && seedFromInverseDepth(track, .25, point, inliers) == DepthUse::PredictOnly
+        && inliers.empty() && (point.head<3>() - target).norm() < .001,
+        "Pure rotation created a landmark or failed to provide a tracking hint");
+
+  okvis::triangulation::MotionFilter motion;
+  check(!motion.prepare(), "No map matches produced a pose covariance");
+  for (int i = 0; i < 30; ++i) {
+    const Eigen::Vector3d p(.2 * (i % 6 - 2), .2 * (i / 6 - 2), 3. + i % 4);
+    Eigen::Vector2d pixel;
+    check(camera->project(p, &pixel) == okvis::cameras::ProjectionStatus::Successful,
+          "Cannot project pose inlier");
+    motion.addPoseInlier(*camera, p, pixel, 1.);
+  }
+  check(motion.prepare(), "Distributed map matches produced no pose covariance");
+  track.views.resize(1);
+  add(.1, 0., false);
+  add(.25, 0., false);
+  add(.4, 0., false);
+  check(!motion.inconsistent(track), "A static track was filtered");
+  track.views.front().pixel.y() += 12.;
+  check(motion.inconsistent(track), "Current outlier leaked into the historical fit");
+  track.views.front().sigmaPixels = 12.;
+  check(!motion.inconsistent(track), "Motion filter ignored measurement uncertainty");
+  track.views.front().sigmaPixels = 1.;
+  track.views.resize(1);
+  for (int i = 0; i < 3; ++i) add(0., 0., true);
+  check(!motion.inconsistent(track), "Degenerate historical geometry vetoed a track");
+}
+
+void depthGatingChecks() {
+  std::vector<Eigen::Vector2d> anchors;
+  for (int i = 1; i <= 30; ++i) anchors.emplace_back(.01*i, .015*i + .02);
+  for (int i = 1; i <= 10; ++i) anchors.emplace_back(.02*i, 1. + i);
+  const auto fit = okvis::mde::align(anchors, {});
+  check(std::abs(fit.scale - 1.5) < 1.e-8 && std::abs(fit.shift - .02) < 1.e-8,
+        "Affine inverse-depth fit failed to reject outliers");
+  anchors.resize(8);
+  check(!okvis::mde::align(anchors, fit).scale, "Too few anchors reused stale alignment");
+  anchors.assign(20, Eigen::Vector2d(.1, .2));
+  check(!okvis::mde::align(anchors, fit).scale, "Single-depth anchors constrained scale and offset");
+  for (int i = 0; i < 20; ++i) anchors[i] = Eigen::Vector2d(.01*i + .01, .3 - .01*i);
+  check(!okvis::mde::align(anchors, {}).scale, "Negative depth scale was accepted");
+  anchors.resize(4);
+  check(!okvis::mde::validate(fit, anchors), "Poor holdout agreement admitted a bad scale");
+  for (auto& a : anchors) a.y() = fit.apply(a.x());
+  check(okvis::mde::validate(fit, anchors), "Consistent holdout rejected");
+  anchors.resize(3);
+  check(!okvis::mde::validate(fit, anchors), "Insufficient holdout accepted");
+
+  const auto camera = Camera::createTestObject();
+  const Eigen::Vector3d previous(.1, .3, 6.);
+  const okvis::kinematics::Transformation T_CP(
+      Eigen::Vector3d(.5, 0., -2.), Eigen::Quaterniond::Identity());
+  Eigen::Vector2d pixel;
+  const Eigen::Vector3d actual(.6, .3, 4.);
+  check(camera->project(actual, &pixel) == okvis::cameras::ProjectionStatus::Successful,
+        "Cannot project translated sample");
+  double variance = 0.;
+  const auto hint = okvis::mde::temporalHint(*camera, T_CP, previous, pixel, 1., .25, .05, variance);
+  check(hint.inverse == .25 && hint.previous == .25 && variance < 1.e-12,
+        "Temporal gate failed to compensate camera translation");
+  check(!okvis::mde::temporalHint(*camera, T_CP, previous, pixel + Eigen::Vector2d(0, 50),
+                                  1., .25, .05, variance).inverse,
+        "Inconsistent projection accepted a network depth");
+  check(!okvis::mde::temporalHint(*camera, T_CP, previous, pixel, 1., .5, .05, variance).inverse,
+        "Unstable inverse depth passed the variance test");
+}
+
+void monocularWindowChecks(const okvis::cameras::NCameraSystem& cameras, const std::string& resources) {
+  okvis::Frontend frontend(1, resources);
+  auto params = parameters(cameras);
+  check(!params.frontend.use_monocular_multiview, "Experimental triangulation enabled by default");
+  auto run = [&](bool multiview, double baseline) {
+    params.frontend.use_monocular_multiview = multiview;
+    frontend.configureTemporalTracking(params.frontend);
+    frontend.setInitialized(false);
+    okvis::ViSlamBackend backend;
+    backend.addCamera(params.camera);
+    backend.addImu(params.imu);
+    // The last pair alone has almost no baseline. The first frame is still
+    // in the active IMU window and has not been promoted to a keyframe.
+    std::vector<okvis::MultiFramePtr> frames;
+    for (double x : {0., baseline - .002, baseline}) {
+      auto frame = geometryFrame(cameras, 1. + .05 * frames.size(), x, frames.size() + 1,
+                                 false, frames.size() == 1);
+      check(backend.addStates(frame, {}, true), "Cannot create monocular window");
+      backend.setPose(okvis::StateId(frame->id()), okvis::kinematics::Transformation(
+          Eigen::Vector3d(x, 0, 0), Eigen::Quaterniond::Identity()));
+      frames.push_back(frame);
+    }
+    bool keyframe = true;
+    check(frontend.dataAssociationAndInitialization(backend, params, frames.back(), true, &keyframe),
+          "Monocular window association failed");
+    std::set<uint64_t> mapped;
+    for (size_t k = 0; k < 48; ++k) {
+      const auto id = frames.back()->landmarkId(0, k);
+      if (!id) continue;
+      okvis::MapPoint2 landmark;
+      check(mapped.insert(id).second && backend.getLandmark(okvis::LandmarkId(id), landmark)
+            && landmark.observations.size() == 3 && frames[0]->landmarkId(0, k) == id
+            && frames[1]->landmarkId(0, 47 - k) == id, "Incorrect multiview binding");
+      check(std::abs(landmark.point.z() / landmark.point.w() - (3.5 + (k % 5) * .13)) < .001,
+            "Incorrect depth recovered from older baseline");
+    }
+    return mapped.size();
+  };
+  check(run(false, .30) == 0, "Legacy path unexpectedly used the older IMU frame");
+  check(run(true, .30) >= 30, "Older baseline was not used to recover depth");
+  check(run(true, .004) == 0, "Nearly parallel rays created finite landmarks");
+}
+
 void vinsPredictionAndStereoChecks(const std::string& resources) {
   // 1. Predicted initial flow (1-level LK) recovers large shifts; bad predictions fall back to 3-level.
   const auto monoCameras = cameraSystem();
@@ -273,6 +573,23 @@ void vinsPredictionAndStereoChecks(const std::string& resources) {
     *pixel = cv::Point2f(float(p.x() + 27.5), float(p.y() - 13.5));
     return true;
   };
+  okvis::TemporalFeatureTracker unbound(params.frontend);
+  unbound.propose(image, okvis::Time(1.));
+  const auto ids = unbound.commit(image, okvis::Time(1.), keys);
+  okvis::TemporalFeatureTracker::PredictionHints hints{okvis::Time(.9), {}};
+  for (size_t i = 0; i < ids.size(); ++i)
+    hints.points.emplace(ids[i].id, Eigen::Vector3d(keys[i].pt.x, keys[i].pt.y, 1.));
+  size_t calls = 0;
+  auto countCalls = [&](const Eigen::Vector3d& p, cv::Point2f* pixel) {
+    ++calls;
+    return accuratePredictor(p, pixel);
+  };
+  unbound.propose(largeShift, okvis::Time(1.05), countCalls, &hints);
+  check(!calls, "Stale network hints seeded LK");
+  hints.timestamp = okvis::Time(1.);
+  const auto guided = unbound.propose(largeShift, okvis::Time(1.05), countCalls, &hints);
+  check(calls == ids.size() && guided.size() >= keys.size() * .8 && !unbound.numTrackPoints(),
+        "One-frame depth predictions failed or became persistent map points");
   const auto predictedTracked = tracker.propose(largeShift, okvis::Time(1.05), accuratePredictor);
   check(predictedTracked.size() >= keys.size() * .8,
         "Predicted 1-level LK failed under large inter-frame motion");
@@ -379,8 +696,15 @@ int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Expected vocabulary resource directory");
     const auto cameras = cameraSystem();
+    lightGlueChecks();
+    lightGlueRefinementChecks();
+    hfNetTrackingChecks(cameras);
     imageTrackingChecks(cameras, argv[1]);
     geometryChecks(cameras, argv[1]);
+    floatMapRecoveryChecks(cameras, argv[1]);
+    monocularSolverChecks();
+    depthGatingChecks();
+    monocularWindowChecks(cameras, argv[1]);
     vinsPredictionAndStereoChecks(argv[1]);
     std::cout << "LK, mask, feature lifetime, pre-insertion RANSAC, VINS prediction/stereo and temporal map initialization passed\n";
     return 0;

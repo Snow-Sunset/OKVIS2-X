@@ -30,6 +30,7 @@
 #include <opencv2/imgcodecs/imgcodecs.hpp>
 
 #include <okvis/ViSlamBackend.hpp>
+#include "MonocularDepthFactors.hpp"
 #include <okvis/PseudoInverse.hpp>
 #include <okvis/Component.hpp>
 #include <okvis/cameras/EquidistantDistortion.hpp>
@@ -885,6 +886,12 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
   t1.stop();
   trackingTiming.stop();
 
+  // Retain a few more visual keyframes before the two local refinement
+  // passes. Never unfreeze old states or alter the full graph's priors.
+  if (refinement_ && !realtimeGraph_.states_.empty() &&
+      refinement_->expandWindow(realtimeGraph_.states_.rbegin()->second.timestamp.toSec()))
+    numKeyframes += 3;
+
   // first eliminate the IMU frames that are too much and that are not keyframes
   auto imuTiming = timings.measure("eliminate_imu_frames");
   TimerSwitchable t2("7.2 eliminate IMU frames");
@@ -1193,15 +1200,67 @@ void ViSlamBackend::optimiseRealtimeGraph(
     }
   }
 
+  int refineStage = 0;
+  double depthWeight = 1.;
+  double* biasAnchor = nullptr;
 
+  if (refinement_ && isInitialised && !onlyNewestState) {
+    const double stamp = realtimeGraph_.states_.rbegin()->second.timestamp.toSec();
+    if (refinement_->due(stamp)) {
+      const auto uncertainty = measureMonocularVi();
+      refinement_->update(stamp, uncertainty);
+      LOG(INFO) << "MonoVI state=" << realtimeGraph_.states_.rbegin()->first.value()
+                << " scale_sigma=" << uncertainty.relativeScale
+                << " ba_sigma=" << uncertainty.accBias
+                << " hold_ba=" << refinement_->holdAccBias()
+                << " depth_weight=" << refinement_->depthWeight();
+    }
+    depthWeight = refinement_->depthWeight();
+    refineStage = refinement_->pendingStage(stamp);
+    if (refinement_->holdAccBias()) {
+      // Keep the common b_a offset from drifting during weak excitation.
+      // Anchor one state only; IMU random walks still couple subsequent biases.
+      auto* first = realtimeGraph_.states_.begin()->second.speedAndBias->parameters();
+      auto& problem = *realtimeGraph_.problem_;
+      if (problem.HasParameterBlock(first) && !problem.IsParameterBlockConstant(first) &&
+          !problem.GetManifold(first)) biasAnchor = first;
+    }
+  }
+
+  // Association and outlier removal can change bindings before the joint solve.
+  // Recheck each key and never replay measurements in a subsequent frame.
+  std::vector<MonocularDepthPrior> priors;
+  MonocularDepthFactors depthFactors(*realtimeGraph_.problem_);
+  if (!onlyNewestState && !depthPriors_.empty()) {
+    priors.swap(depthPriors_);
+    if (depthWeight <= 0.) priors.clear();
+    for (auto& prior : priors) prior.sigma /= std::sqrt(depthWeight);
+    auto& newest = *realtimeGraph_.states_.rbegin();
+    for (const auto& prior : priors) {
+      const auto obs = newest.second.observations.find(prior.key);
+      if (obs == newest.second.observations.end() || obs->second.landmarkId != prior.landmark) continue;
+      depthFactors.add(prior, newest.second.pose->parameters(),
+          newest.second.extrinsics.at(prior.key.cameraIndex)->parameters(),
+          realtimeGraph_.landmarks_.at(prior.landmark).hPoint->parameters(), ordinalDepth_);
+    }
+    LOG_IF(INFO, refinement_ || newest.first.value() % 20 == 0)
+        << "MDE-VIO joint solve priors=" << depthFactors.numPriors()
+        << " ordinal=" << depthFactors.numPairs();
+  }
 
   // run the optimiser
-  realtimeGraph_.options_.trust_region_strategy_type = ::ceres::DOGLEG;
-  realtimeGraph_.options_.function_tolerance = 1.0e-4;
+  realtimeGraph_.options_.trust_region_strategy_type =
+      refineStage ? ::ceres::LEVENBERG_MARQUARDT : ::ceres::DOGLEG;
+  realtimeGraph_.options_.function_tolerance = refineStage ? 1.0e-6 : 1.0e-4;
   realtimeGraph_.options_.parameter_tolerance = 1.0e-6;
   if (onlyNewestState) {
     // Only the newest pose and speed/bias are variable (15-DoF); skip Schur elimination.
     realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_QR;
+    realtimeGraph_.options_.linear_solver_ordering.reset();
+  } else if (stableOrdering_) {
+    // Ceres sorts explicitly grouped blocks by address. Its automatic Schur
+    // ordering instead starts from the program's parameter insertion order.
+    realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_SCHUR;
     realtimeGraph_.options_.linear_solver_ordering.reset();
   } else {
     // Explicit Schur ordering (group 0: landmarks, group 1: states/extrinsics/GPS) avoids
@@ -1212,7 +1271,7 @@ void ViSlamBackend::optimiseRealtimeGraph(
     size_t numVariableLandmarks = 0;
     for (const auto& lm : realtimeGraph_.landmarks_) {
       double* ptr = lm.second.hPoint->parameters();
-      if (realtimeGraph_.problem_->HasParameterBlock(ptr)) {
+      if (!depthFactors.keepInSchurComplement(ptr) && realtimeGraph_.problem_->HasParameterBlock(ptr)) {
         ordering->AddElementToGroup(ptr, 0);
         if (!realtimeGraph_.problem_->IsParameterBlockConstant(ptr)) {
           ++numVariableLandmarks;
@@ -1250,7 +1309,21 @@ void ViSlamBackend::optimiseRealtimeGraph(
     realtimeCudaFailed_ = true;
     cudaSolve = false;
   }
+  if (stableOrdering_) options.dense_linear_algebra_library_type = ::ceres::EIGEN;
   if (cudaSolve) options.dense_linear_algebra_library_type = ::ceres::CUDA;
+  // The graph does not own manifolds. Release the temporary restriction
+  // before any subsequent solve, also when Ceres throws.
+  struct BiasGuard {
+    ::ceres::Problem& problem;
+    double* block;
+    ::ceres::SubsetManifold manifold{9, {6, 7, 8}};
+    BiasGuard(::ceres::Problem& p, double* b) : problem(p), block(b) {
+      problem.SetManifold(block, &manifold);
+    }
+    ~BiasGuard() { problem.SetManifold(block, nullptr); }
+  };
+  std::optional<BiasGuard> guard;
+  if (biasAnchor) guard.emplace(*realtimeGraph_.problem_, biasAnchor);
   setupTiming.stop();
   realtimeGraph_.optimise(numIter, numThreads, verbose);
   options.dense_linear_algebra_library_type = cpuLibrary;
@@ -1259,6 +1332,14 @@ void ViSlamBackend::optimiseRealtimeGraph(
                  << realtimeGraph_.summary_.message;
     realtimeCudaFailed_ = true;
     realtimeGraph_.optimise(numIter, numThreads, verbose);
+  }
+  guard.reset();
+  if (refineStage && realtimeGraph_.summary_.IsSolutionUsable()) {
+    refinement_->acceptStage();
+    LOG(INFO) << "MonoVI refined stage=" << refineStage
+              << " state=" << realtimeGraph_.states_.rbegin()->first.value()
+              << " cost=" << realtimeGraph_.summary_.initial_cost
+              << " -> " << realtimeGraph_.summary_.final_cost;
   }
   if (!onlyNewestState) {
     const auto& s = realtimeGraph_.summary_;
@@ -3368,6 +3449,8 @@ int ViSlamBackend::prunePlaceRecognitionFrames() {
 
 void ViSlamBackend::clear()
 {
+  if (refinement_) refinement_.emplace();
+  depthPriors_.clear();
   // clear underlying graphs
   realtimeGraph_.clear();
   fullGraph_.clear();

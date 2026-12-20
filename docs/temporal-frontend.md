@@ -20,6 +20,10 @@
    直接按共享轨迹 ID 配对三角化（替代 BRISK stereo 匹配），其他相机对保留 BRISK stereo，
    并继续跳过 reservation。
 
+单目可选用[多视角三角化与 MoGe-2 深度先验](monocular-triangulation.md)。
+开启 `use_monocular_multiview` 后，单目时序建点会在关键帧和活动 IMU 帧中按轨迹选择参考，
+用其余观测验证和精化深度。不开启时保持上述顺序。仅设置多视角开关不会启动神经网络。
+
 成熟指轨迹长度达到门限；是否已有可靠地图点是另一状态。成熟轨迹可以尚未建图；轨迹
 连续性本身不代表三维几何有效。单目初始化期间，至少 15 个连续跟踪点允许系统继续等待
 轨迹成熟和有效视差，避免因 reservation 阶段没有地图观测而反复重置。
@@ -37,6 +41,8 @@ frontend_parameters:
   track_max_gap: 0.5
   track_use_prediction: true
   use_stereo_tracking: true
+  use_monocular_multiview: false
+  use_monocular_motion_filter: false
 ```
 
 `track_min_length` 至少为 2。`track_min_distance` 是圆形 mask 的像素半径；
@@ -60,7 +66,7 @@ LK 使用 21×21 窗口，无初值/退回时 3 层金字塔、有预测初值�
 不直接接纳前端 pose-only 求解的图观测。后端反馈快照包含局部地图和轨迹到地图点的绑定；
 图合并后的新绑定覆盖前端缓存。前端只保留当前图像仍可见轨迹的绑定。后端重置通过新版本
 失效反馈清除旧绑定。轨迹元数据随 `Frame` 复制、冷图像释放和同构建的 payload 归档保留；
-payload 格式版本变为 `OKVFRM02`，不兼容旧构建的临时 payload 文件。保存地图中的历史帧
+payload 格式版本变为 `OKVFRM03`，逐观测保存像素标准差，不兼容旧构建的临时 payload 文件。保存地图中的历史帧
 可以没有轨迹元数据，仍可用 BRISK 恢复和回环。
 
 ## 特征跟踪帧数可视化
@@ -80,12 +86,33 @@ ROS 图像话题（节点命名空间内）：`cam0_tracks`/`cam1_tracks` 为独
 同步模式使用 `*_matches`。帧数统计连续处理的相机图像，不是后端接纳帧数。
 绘图读取入队时复制的观测信息，后续后端图更新不会改变已排队的帧数。
 
-## 后续替换 HFNet
+## SuperPoint + LightGlue 单目跟踪
 
-当前实现不引入 HFNet 依赖。`TemporalFeatureTracker::propose()` 输出对应旧轨迹的候选
-关键点；`commit()` 在描述子提取删除/重排关键点后提交最终轨迹。`class_id` 只临时保存
-上一帧特征索引，不能作为长期轨迹 ID。后续用 HFNet 帧间匹配替换 propose 中的 LK 时，
-保持这个对应关系和 commit 接口，地图关联、reservation 和时序三角化可继续使用。
+[单目示例](../config/GEOOE/okvis2-Urban_Tunnel01-mono-superpoint-lightglue-moge.yaml)沿用 VI 精化、动态过滤、多视角三角化和 MoGe 补点。配置中同时指定 `superpoint_engine`、`lightglue_engine`，开启 `use_temporal_tracking`，关闭 `use_hfnet` 和回环。[VBR 示例](../config/vbr/okvis2-campus-train0-mono-superpoint-lightglue-moge.yaml)使用相同前端。两组相机的宽高比不同，需要分别构建 MoGe 引擎。
+
+- **检测**。SuperPoint 接收 960×800 灰度图，在网络内除以 255。对分数图做半径 4 的局部极大值检测、最小间距筛选和亚像素插值，取最多 512 个特征。按 SuperPoint 的 `align_corners=True` 坐标约定采样 256 维描述子并归一化，观测位置映射到原始相机图像。沿用项目的 NMS 和亚像素细化，检测位置可能与上游 Python 默认实现有差别。
+- **时序匹配**。上一帧和当前帧各用 N 行输入。每行含 256 维描述子、按原图中心和最长边一半归一化的 xy、一个注意力偏置。补齐行偏置为 −10000，所有注意力和最终指派均屏蔽补齐项。使用九层 LightGlue，不做提前停止或点裁剪。只接受双向最大且分数严格超过 `lightglue_threshold` 的匹配。没有匹配的点分配新 ID，遇到空帧或过长时间间隔不会继承旧 ID。下一帧 LightGlue 的输入始终沿用原始检测坐标及对应描述子。
+- **地图关联**。成熟轨迹仍按 ID 关联地图点，地图恢复用 256 维描述子的 L2 距离，阈值由 `superpoint_map_threshold` 设置。LightGlue 只匹配相邻帧，不直接改变后端因子。记录 `extractor=superpoint_lightglue` 和抽样的 `LightGlue matches` 日志。
+
+### 可选 LK 精化和观测权重
+
+在 `frontend_parameters` 中打开 `lightglue_lk_refinement`。每个图像对都从上一帧原始检测坐标出发，用 LightGlue 对应的当前帧坐标初始化单层 LK。精化坐标只用于当前帧反投影、几何检查和后端测量。前向或反向失败、越界、位移修正过大或往返误差超限，均保留原坐标、原匹配和原始点的噪声。日志每 100 次输出一组 `LightGlue LK refined=… matched=…`。
+
+| 参数 | Urban_Tunnel01 示例 | 含义 |
+|---|---:|---|
+| `lightglue_lk_refinement` | true | 全局默认关闭。需同时配置单目 SuperPoint 和 LightGlue |
+| `lightglue_lk_window` | 15 | 原图像素窗口边长，至少 3 的奇数 |
+| `lightglue_lk_max_correction` | 2.0 | 相对本帧原始检测坐标的最大修正，单位 px |
+| `track_max_fb_error` | 0.5 | 最大往返误差，单位 px |
+| `superpoint_pixel_sigma` | 1.5 | 新点、未精化点或精化失败点的像素标准差，默认 1.0 px |
+| `lightglue_lk_pixel_sigma` | 1.0 | 通过精化检测的像素标准差，配置省略时沿用原始点的值 |
+| `track_use_prediction` | false | 在 SuperPoint 路径上控制是否额外收紧成熟轨迹的地图关联门限 |
+
+重投影信息矩阵为 I/σ²。示例中原始点的信息权重是精化点的 4/9。仅当前观测携带该权重，下一帧重新判定。关键点尺寸、三角化视差门限、运动过滤和初始化器的原始尺度保持不变。BRISK 与 HF-Net 仍使用尺寸对应的 64/size²。地图候选在历史观测全部被过滤时直接丢弃。成熟与未成熟浮点描述子都比较平方 L2，配置项 `superpoint_map_threshold` 仍填欧氏距离，例如 0.7 在内部换算为 0.49。
+
+开启额外的预测检查时，单目系统初始化后使用 IMU 传播位姿投影已绑定地图点。至少有 20 个具有三次以上观测的路标且预测残差中位数 ≤4 px 时，门限取原阈值与 max(6 px, 4 × 中位数) 的较小值。同一路标有多个合格候选时优先保留较长轨迹。关闭此项仍执行原有地图投影检查、视觉惯性优化和配置中的运动过滤。建议在目标序列上单独验证此开关。
+
+编译参数、模型转换和回放指令见[单目运行说明](monocular-triangulation.md)。
 
 ## 验证
 
@@ -97,5 +124,5 @@ ctest --test-dir <build-dir> -R 'okvis_(temporal_frontend|tracking_frontend|fram
 ```
 
 覆盖图像平移下的 LK 精度、描述子删除/重排后的 ID、圆形 mask、间隔重置、年轻轨迹预留、
-描述子不一致时的成熟轨迹关联、延迟图合并反馈、时序 RANSAC 外点过滤及单目建图。
+描述子不一致时的成熟轨迹关联、未成熟浮点地图点阈值、LK 修正与回退、观测噪声归档、预测门限、延迟图合并反馈、时序 RANSAC 外点过滤及单目建图。
 真实序列的精度、跟踪存活率及实时耗时仍需使用相同输入频率与配置做回放对比。

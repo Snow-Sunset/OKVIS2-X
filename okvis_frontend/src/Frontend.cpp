@@ -19,6 +19,8 @@
 
 #include "okvis/assert_macros.hpp"
 #include "PlaceRecognitionDb.hpp"
+#include "MonocularTriangulation.hpp"
+#include "MonocularDepth.hpp"
 #include <opencv2/imgcodecs.hpp>
 #include <array>
 #include <condition_variable>
@@ -158,23 +160,30 @@ void Frontend::configureTemporalTracking(const FrontendParameters& parameters,
       && std::isfinite(parameters.track_max_gap) && parameters.track_max_gap > 0,
       "Invalid temporal tracking parameters")
   temporalParameters_ = parameters;
+  monocularDepth_.reset();
+  if (!parameters.moge_model.empty()) monocularDepth_ = std::make_unique<MonocularDepth>(parameters);
   frameTimingsEnabled_ = enableCuda.value_or(timing::FrameTimings::loggingEnabled());
   pendingTrackPointFeedback_.assign(numCameras_, nullptr);
+  pendingDepthHints_.reset();
   temporalTrackers_.clear();
   for (size_t i = 0; i < numCameras_; ++i)
     temporalTrackers_.emplace_back(new TemporalFeatureTracker(parameters, i));
 
-  if (parameters.use_hfnet) {
+  if (parameters.useDeepFeatures()) {
     HfNetConfig cfg;
-    cfg.localEnginePath = parameters.hfnet_local_engine;
-    cfg.globalEnginePath = parameters.hfnet_global_engine;
+    cfg.superPoint = parameters.useSuperPoint();
+    cfg.localEnginePath = cfg.superPoint ? parameters.superpoint_engine : parameters.hfnet_local_engine;
+    if (!cfg.superPoint) cfg.globalEnginePath = parameters.hfnet_global_engine;
     cfg.inputWidth = parameters.hfnet_input_width;
     cfg.inputHeight = parameters.hfnet_input_height;
     cfg.keypointThreshold = float(parameters.hfnet_keypoint_threshold);
     cfg.nmsRadius = parameters.hfnet_nms_radius;
     cfg.cudaPostprocessing = enableCuda;
     hfNetExtractor_ = std::make_shared<HfNetExtractor>(cfg);
-    if (!HfNetExtractor::isCompiledWithTensorRT()) {
+    if (cfg.superPoint) {
+      if (!hfNetExtractor_->hasLocalEngine()) throw Exception("Failed to load SuperPoint TensorRT engine");
+      LOG(INFO) << "SuperPoint + LightGlue temporal tracking enabled";
+    } else if (!HfNetExtractor::isCompiledWithTensorRT()) {
       LOG(ERROR) << "use_hfnet=true requested, but OKVIS2-X was built without -DUSE_HFNET=ON (TensorRT).";
     } else {
       LOG(INFO) << "HFNet configured: localEngine=" << (hfNetExtractor_->hasLocalEngine() ? "ready" : "missing")
@@ -422,8 +431,10 @@ Frontend::HfNetImageFeatures Frontend::extractHfNetImage(const cv::Mat& image) c
                     "use_hfnet=true but HFNet local TensorRT engine is not loaded. "
                     "Build with -DUSE_HFNET=ON and set frontend_parameters.hfnet_local_engine.")
   HfNetImageFeatures features;
-  hfNetExtractor_->extractLocal(image, int(briskDetectionMaximumKeypoints_),
-      float(temporalParameters_.track_min_distance), features.keypoints, features.descriptors);
+  if (!hfNetExtractor_->extractLocal(image, int(briskDetectionMaximumKeypoints_),
+      float(temporalParameters_.track_min_distance), features.keypoints, features.descriptors)) {
+    throw Exception("TensorRT keypoint and local descriptor extraction failed");
+  }
   return features;
 }
 
@@ -464,7 +475,7 @@ bool Frontend::detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& fr
     applyTrackPointFeedback(cameraIndex);
   }
 
-  if (temporalParameters_.use_hfnet) {
+  if (temporalParameters_.useDeepFeatures()) {
     const auto tStart = std::chrono::steady_clock::now();
     const bool useTemporal = temporalParameters_.use_temporal_tracking && !temporalTrackers_.empty();
     const bool runStereoWithCam0 = useTemporal && stereo && cameraIndex == 0;
@@ -474,9 +485,8 @@ bool Frontend::detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& fr
     const auto& [keys0, descs0] = features ? (*features)[cameraIndex]
                                          : (extracted0 = extractHfNetImage(image));
     const auto tExtract0 = std::chrono::steady_clock::now();
-    frameOut->resetKeypoints(cameraIndex, keys0);
-    frameOut->resetDescriptors(cameraIndex, descs0);
-    frameOut->computeBackProjections(cameraIndex);
+    std::vector<cv::KeyPoint> refined;
+    const bool refine = useTemporal && temporalParameters_.lightglue_lk_refinement;
 
     std::vector<FeatureTrack> cam0Tracks;
     size_t tracked0Count = 0;
@@ -499,7 +509,14 @@ bool Frontend::detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& fr
       }
       cam0Tracks = temporalTrackers_[cameraIndex]->trackByDescriptors(
           image, frameOut->timestamp(), keys0, descs0,
-          temporalParameters_.hfnet_matching_threshold, predictor);
+          temporalParameters_.hfnet_matching_threshold, predictor, refine ? &refined : nullptr);
+    }
+    // resetKeypoints clears track metadata. Install the final measurement before
+    // computing rays or assigning track identities, including for pre-extracted frames.
+    frameOut->resetKeypoints(cameraIndex, refine ? refined : keys0);
+    frameOut->resetDescriptors(cameraIndex, descs0);
+    frameOut->computeBackProjections(cameraIndex);
+    if (useTemporal) {
       for (size_t k = 0; k < cam0Tracks.size(); ++k) {
         frameOut->setFeatureTrack(cameraIndex, k, cam0Tracks[k]);
         if (cam0Tracks[k].length > 1) ++tracked0Count;
@@ -541,7 +558,8 @@ bool Frontend::detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& fr
       const auto ms = [](auto a, auto b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
       };
-      LOG_EVERY_N(INFO, 50) << "HFNet frontend: kpts0=" << keys0.size()
+      LOG_EVERY_N(INFO, 50) << (temporalParameters_.useSuperPoint() ? "SuperPoint+LightGlue" : "HFNet")
+                            << " frontend: kpts0=" << keys0.size()
                             << " tracked0=" << tracked0Count
                             << " kpts1=" << keys1Count
                             << " stereo_matched=" << stereoMatchedCount
@@ -565,7 +583,7 @@ bool Frontend::detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& fr
         featureTimings.record("finish_stereo", Timings::milliseconds(tFinishStereo - tStereoMatch));
       }
       featureTimings.logHfNetFeatures(frameOut->timestamp().toNSec(), cameraIndex,
-                                      bool(features), startedAt);
+                                      bool(features), startedAt, temporalParameters_.useSuperPoint());
     }
     return true;
   }
@@ -601,7 +619,13 @@ bool Frontend::detectAndDescribeImpl(size_t cameraIndex, const MultiFramePtr& fr
         return true;
       };
     }
-    auto tracked = temporalTrackers_[cameraIndex]->propose(image, frameOut->timestamp(), predictor);
+    std::optional<TemporalFeatureTracker::PredictionHints> hints;
+    if (monocularDepth_ && frameOut->cameraSystem().cameraType(cameraIndex).isUsed) {
+      std::lock_guard<std::mutex> lock(trackPointFeedbackMutex_);
+      hints.swap(pendingDepthHints_);
+    }
+    auto tracked = temporalTrackers_[cameraIndex]->propose(
+        image, frameOut->timestamp(), predictor, hints ? &*hints : nullptr);
     trackTiming.stop();
     auto detectTiming = featureTimings.measure("replenish_keypoints");
     cv::Mat mask(image.size(), CV_8UC1, cv::Scalar(255));
@@ -1013,6 +1037,8 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
       if (framesInOut->getKeypoint(camIdx, keypointIdx, kp)) {
         double size = 1.0;
         framesInOut->getKeypointSize(camIdx, keypointIdx, size);
+        const double information = framesInOut->featureTrack(camIdx, keypointIdx)
+                                       .reprojectionInformation(size);
         switch (distortionType) {
         case okvis::cameras::NCameraSystem::RadialTangential: {
           std::shared_ptr<
@@ -1023,7 +1049,7 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
                 camIdx),
               camIdx,
               kp,
-              64.0 / (size * size) * Eigen::Matrix2d::Identity()));
+              information * Eigen::Matrix2d::Identity()));
           reprojectionErrors.push_back(reprojectionError);
           quickSolver.AddResidualBlock(reprojectionError.get(),
                                        &cauchyLoss,
@@ -1041,7 +1067,7 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
                   camIdx),
                 camIdx,
                 kp,
-                64.0 / (size * size) * Eigen::Matrix2d::Identity()));
+                information * Eigen::Matrix2d::Identity()));
           reprojectionErrors.push_back(reprojectionError);
           quickSolver.AddResidualBlock(reprojectionError.get(),
                                        &cauchyLoss,
@@ -1059,7 +1085,7 @@ bool Frontend::verifyPlaceRecognitionSnapshot(const ViParameters& params,
                 camIdx),
               camIdx,
               kp,
-              64.0 / (size * size) * Eigen::Matrix2d::Identity()));
+              information * Eigen::Matrix2d::Identity()));
           reprojectionErrors.push_back(reprojectionError);
           quickSolver.AddResidualBlock(reprojectionError.get(),
                                        &cauchyLoss,
@@ -1647,6 +1673,7 @@ void Frontend::endCnnThreads() {
 
 void Frontend::clear()
 {
+  if (monocularDepth_) monocularDepth_->reset();
   stopPlaceRecognition(false);
   placeRecognition_.reset();
   pendingPlaceRecognitionFrames_.clear();
@@ -1660,6 +1687,7 @@ void Frontend::clear()
     {
       std::lock_guard<std::mutex> feedbackLock(trackPointFeedbackMutex_);
       pendingTrackPointFeedback_[im].reset();
+      pendingDepthHints_.reset();
     }
     temporalTrackers_[im]->reset();
   }
@@ -1864,7 +1892,23 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       const auto camera = current->geometryAs<CAMERA_GEOMETRY>(im);
       const auto T_CW = (estimator.pose(currentId) * estimator.extrinsics(currentId, im)).inverse();
       const double f = .5 * (camera->focalLengthU() + camera->focalLengthV());
-      const double threshold = 3.0 + f * (params.imu.use ? .06 : .34);
+      double threshold = 3.0 + f * (params.imu.use ? .06 : .34);
+      const bool checkPrediction = params.frontend.useSuperPoint() &&
+          params.frontend.track_use_prediction && params.imu.use && isInitialized_;
+      struct Candidate {
+        size_t key;
+        LandmarkId landmark;
+        uint32_t length;
+        double error;
+      };
+      std::vector<Candidate> candidates;
+      std::vector<double> predictionErrors;
+      const auto bind = [&](size_t k, LandmarkId landmark) {
+        if (!used.insert(landmark).second) return;
+        current->setLandmarkId(im, k, landmark.value(), FeatureAssociation::TemporalTrack);
+        estimator.addObservation<CAMERA_GEOMETRY>(landmark, currentId, im, k);
+        ++ctr;
+      };
       for (size_t k = 0; k < current->numKeypoints(im); ++k) {
         const auto track = current->featureTrack(im, k);
         if (!track.mature(params.frontend.track_min_length) || current->landmarkId(im, k)) continue;
@@ -1872,17 +1916,30 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         if (bound == bindings.end() || bound->second.ambiguous) continue;
         const LandmarkId landmark = bound->second.landmark;
         Estimator::LandmarkEstimate point;
-        if (used.count(landmark) || !estimator.getLandmarkEstimate(landmark, point)
+        if (!estimator.getLandmarkEstimate(landmark, point)
             || point.classification == 10 || point.classification == 11) continue;
         Eigen::Vector2d measured, projected;
-        current->getKeypoint(im, k, measured);
+        if (!current->getKeypoint(im, k, measured) || !measured.allFinite()) continue;
         if (camera->projectHomogeneous(T_CW * Eigen::Vector4d(point.point), &projected)
                 != cameras::ProjectionStatus::Successful
-            || !projected.allFinite() || (measured - projected).norm() > threshold) continue;
-        current->setLandmarkId(im, k, landmark.value(), FeatureAssociation::TemporalTrack);
-        estimator.addObservation<CAMERA_GEOMETRY>(landmark, currentId, im, k);
-        used.insert(landmark);
-        ++ctr;
+            || !projected.allFinite()) continue;
+        const double error = (measured - projected).norm();
+        if (!checkPrediction) {
+          if (error <= threshold) bind(k, landmark);
+          continue;
+        }
+        if (point.numObservations >= 3) predictionErrors.push_back(error);
+        if (error <= threshold) candidates.push_back({k, landmark, track.length, error});
+      }
+      if (checkPrediction) {
+        threshold = temporalPredictionGate(std::move(predictionErrors), threshold);
+        // When two tracks refer to the same landmark, prefer the longer one
+        // among geometrically admissible candidates. Preserve graph insertion order.
+        std::map<LandmarkId, uint32_t> longest;
+        for (const auto& c : candidates)
+          if (c.error <= threshold) longest[c.landmark] = std::max(longest[c.landmark], c.length);
+        for (const auto& c : candidates)
+          if (c.error <= threshold && c.length == longest.at(c.landmark)) bind(c.key, c.landmark);
       }
     }
   }
@@ -1989,7 +2046,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
           int(numDescriptorsToKeep), descCols, descType, dataPtr);
       landmarkToMatch.e_W.resize(3,numDescriptorsToKeep);
       landmarkToMatch.r_W.resize(3,numDescriptorsToKeep);
-      size_t o=0;
+      size_t storedRows = 0;
       for (size_t end = landmark.firstObservation + landmark.estimate.numObservations;
            end > landmark.firstObservation; --end) {
         const KeypointIdentifier& kid = observations[end - 1];
@@ -2056,21 +2113,18 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
           landmarkToMatch.r_W.col(worstIdx) = T_WC_old.r();
 
           // remember which were used
-          o = std::max(o, worstIdx);
+          storedRows = std::max(storedRows, worstIdx + 1);
           bestScores[worstIdx] = score;
         }
       }
 
-      // crop unused bottom rows / right cols
-      landmarkToMatch.descriptors = landmarkToMatch.descriptors(cv::Rect(0, 0, descCols, int(o + 1)));
-      landmarkToMatch.e_W.conservativeResize(3,o + 1);
-      landmarkToMatch.r_W.conservativeResize(3,o + 1);
-      dataPtr += (o + 1) * descRowBytes;
-
-      if(landmarkToMatch.descriptors.rows==0) {
-        // no observations -- weird.
-        continue;
-      }
+      // All observations can be pruned. In that case neither descriptors nor
+      // rays have been written, so the next landmark can reuse this storage.
+      if (!storedRows) continue;
+      landmarkToMatch.descriptors = landmarkToMatch.descriptors.rowRange(0, int(storedRows));
+      landmarkToMatch.e_W.conservativeResize(3, storedRows);
+      landmarkToMatch.r_W.conservativeResize(3, storedRows);
+      dataPtr += storedRows * descRowBytes;
 
       // check classification
       if (landmark.estimate.classification == 10 || landmark.estimate.classification == 11) {
@@ -2126,7 +2180,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
             ? FeatureAssociation::LoopClosure : FeatureAssociation::BriskMap);
         estimator.addObservation<CAMERA_GEOMETRY>(
               lmIds[k], StateId(currentFrameId), im, k);
-        if (landmarksToMatch[lmIds[k]].ignore) {
+        if (landmarksToMatch.at(lmIds[k]).ignore) {
           estimator.setObservationInformation(StateId(currentFrameId), im, k,
                                               Eigen::Matrix2d::Identity()*0.00001);
         }
@@ -2254,7 +2308,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
         if (!multiFrame->getKeypoint(im, k, pixel) || !pixel.allFinite()
             || !multiFrame->getKeypointSize(im, k, kpSize) || !std::isfinite(kpSize)
             || kpSize <= 0.0) continue;
-        double infoWeight = 64.0 / (kpSize * kpSize);
+        double infoWeight = multiFrame->featureTrack(im, k).reprojectionInformation(kpSize);
         if (lm.classification == 10 || lm.classification == 11) infoWeight = 0.00001;
         auto& landmark = landmarks[lmId];
         if (!landmark) {
@@ -2276,7 +2330,10 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     solverOptions.num_threads = 1;
     solverOptions.linear_solver_type = ::ceres::DENSE_QR;
     solverOptions.max_num_iterations = std::max(2, maxIter);
-    solverOptions.max_solver_time_in_seconds = 0.004;
+    if (params.estimator.enforce_realtime || !params.frontend.use_monocular_multiview ||
+        multiFrame->numFrames() != 1) {
+      solverOptions.max_solver_time_in_seconds = 0.004;
+    }
     solverOptions.minimizer_progress_to_stdout = false;
     ::ceres::Solver::Summary summary;
     const auto solveStart = timings.now();
@@ -2360,7 +2417,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     }
 
     // prepare landmarks as visible in this frame
-    AlignedMap<LandmarkId, LandmarkToMatch> landmarksToMatch;
+    const auto& landmarksToMatch = landmarksToMatchVec[im];
     const kinematics::Transformation T_SC = *multiFrame->T_SC(im);
     const kinematics::Transformation T_WC1 = T_WS1 * T_SC;
     const kinematics::Transformation T_CW1 = T_WC1.inverse();
@@ -2368,7 +2425,9 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     // multithreaded matching
     const size_t num_matching_threads = size_t(params.frontend.num_matching_threads);
 
-    std::vector<double> distances(numKeypoints,briskMatchingThreshold_);
+    std::vector<double> distances(numKeypoints, descriptorMatchThreshold(
+        briskMatchingThreshold_, params.frontend.hfnet_matching_threshold,
+        multiFrame->hasFloatDescriptors(im)));
     std::vector<LandmarkId> lmIds(numKeypoints);
     AlignedVector<Eigen::Vector4d> hps_W(numKeypoints, Eigen::Vector4d::Zero());
     std::vector<size_t> ctrs(num_matching_threads);
@@ -2377,7 +2436,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     matchingWorkerPool().runParallel(num_matching_threads, [&](size_t t) {
       matchToMapByThreadUnitialised<CAMERA_GEOMETRY>(
           t, num_matching_threads, estimator, params, currentFrameId,
-          loopClosureLandmarksToUseExclusively, T_WS1, landmarksToMatchVec[im],
+          loopClosureLandmarksToUseExclusively, T_WS1, landmarksToMatch,
           numKeypoints, im, multiFrame, distances, lmIds, hps_W, ctrs);
     });
     immatureMatchTime += timings.now() - matchStart;
@@ -2447,7 +2506,7 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
             ? FeatureAssociation::LoopClosure : FeatureAssociation::BriskMap);
         estimator.addObservation<CAMERA_GEOMETRY>(
             lmIds[k], StateId(currentFrameId), im, k);
-        if (landmarksToMatch[lmIds[k]].ignore) {
+        if (landmarksToMatch.at(lmIds[k]).ignore) {
           estimator.setObservationInformation(StateId(currentFrameId), im, k,
                                               Eigen::Matrix2d::Identity()*0.00001);
         }
@@ -2748,9 +2807,9 @@ void Frontend::matchToMapByThreadUnitialised(
           distances[k] = dist;
           lmIds[k] = it->first;
           ctrs[threadIdx]++;
-          if(!isParallel) {
-            hps_W[k] = hp_W;
-          }
+          // A better parallel match must not inherit the previous candidate's point.
+          if (isParallel) hps_W[k].setZero();
+          else hps_W[k] = hp_W;
         }
       }
     }
@@ -3292,8 +3351,11 @@ bool Frontend::runRansac3d2d(
   typedef opengv::sac_problems::absolute_pose::FrameAbsolutePoseSacProblem<
         opengv::absolute_pose::FrameNoncentralAbsoluteAdapter> AbsoluteModel;
   opengv::sac::Ransac<AbsoluteModel> ransac;
+  // Match temporalRansac's deterministic sampling for single-camera comparisons.
+  const bool fixedSeed = temporalParameters_.use_monocular_multiview
+      && temporalParameters_.use_temporal_tracking && nCameraSystem.numUsedCameras() == 1;
   std::shared_ptr<AbsoluteModel> absposeproblem_ptr(
-        new AbsoluteModel(adapter, AbsoluteModel::Algorithm::GP3P));
+        new AbsoluteModel(adapter, AbsoluteModel::Algorithm::GP3P, !fixedSeed));
   ransac.sac_model_ = absposeproblem_ptr;
   ransac.threshold_ = 16;
   ransac.max_iterations_ = 80;

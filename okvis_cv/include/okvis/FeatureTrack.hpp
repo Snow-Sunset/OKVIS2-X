@@ -16,6 +16,11 @@ struct FeatureTrack {
   uint64_t id = 0;
   uint32_t length = 0;
   FeatureAssociation association = FeatureAssociation::None;
+  double pixelSigma = 0.; ///< This observation only. Zero uses the detector scale.
+
+  double reprojectionInformation(double keypointSize) const {
+    return pixelSigma > 0. ? 1. / (pixelSigma * pixelSigma) : 64. / (keypointSize * keypointSize);
+  }
 
   bool mature(int minimumLength) const {
     return id != 0 && length >= uint32_t(minimumLength);

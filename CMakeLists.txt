@@ -25,7 +25,9 @@ option (USE_NN
 option (USE_GPU
         "Use keypoint classification with GPU inference, requires torch with Cuda" OFF)
 option (USE_HFNET
-        "Use HFNet TensorRT deep feature extractor and global descriptor loop closure" OFF)
+        "Build TensorRT features for HFNet or SuperPoint + LightGlue" OFF)
+option (USE_MOGE "Enable MoGe-2 monocular depth inference with ONNX Runtime" OFF)
+option (USE_MOGE_TRT "Enable MoGe-2 monocular depth inference with TensorRT" OFF)
 option (USE_LIDAR_CUDA
         "Build CUDA preprocessing for LiDAR submaps" ${USE_HFNET})
 option (DO_TIMING

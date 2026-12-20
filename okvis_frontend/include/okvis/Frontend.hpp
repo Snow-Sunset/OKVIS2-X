@@ -36,6 +36,7 @@
 namespace okvis {
 
 namespace timing { class FrameTimings; }
+class MonocularDepth;
 
 /**
  * @brief A frontend using BRISK features
@@ -595,10 +596,12 @@ private:
   std::atomic_bool trackingLost_; ///< Is the tracking currently lost?
 
   FrontendParameters temporalParameters_{};
+  std::unique_ptr<MonocularDepth> monocularDepth_;
   bool frameTimingsEnabled_ = false;
   std::vector<std::unique_ptr<TemporalFeatureTracker>> temporalTrackers_;
   using TrackPoints = std::map<uint64_t, Eigen::Vector3d>;
   std::mutex trackPointFeedbackMutex_;
+  std::optional<TemporalFeatureTracker::PredictionHints> pendingDepthHints_;
   std::vector<std::shared_ptr<const TrackPoints>> pendingTrackPointFeedback_;
   std::shared_ptr<HfNetExtractor> hfNetExtractor_;
 

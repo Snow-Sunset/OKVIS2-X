@@ -24,6 +24,7 @@
 #include <optional>
 
 #include <okvis/AdaptiveImuNoiseEstimator.hpp>
+#include <okvis/MonocularViRefinement.hpp>
 #include <okvis/PlaneMap.hpp>
 #include <okvis/ViGraphEstimator.hpp>
 #include <okvis/init/ShortWindowViRefiner.hpp>
@@ -35,6 +36,16 @@
 namespace okvis {
 
 namespace timing { class FrameTimings; }
+
+/// A learned camera-Z inverse depth, in the current observation's camera.
+struct MonocularDepthPrior {
+  KeypointIdentifier key;
+  LandmarkId landmark;
+  double inverseDepth;
+  double sigma;
+  double previousInverseDepth;
+  Eigen::Vector2d pixel;
+};
 
 //! The estimator class
 /*!
@@ -740,6 +751,23 @@ class ViSlamBackend //: public VioBackendInterface
   /// \brief Clears the underlying graphs and resets everything (so you can re-start).
   void clear();
 
+  void configureMonocularVi(bool stableOrdering, bool refinement) {
+    stableOrdering_ = stableOrdering;
+    if (refinement) refinement_.emplace();
+    else refinement_.reset();
+  }
+
+  /// Gate new depth seeds using the last accepted local window.
+  bool allowMonocularDepthSeeds(double timestamp) const {
+    return !refinement_ || refinement_->allowDepthSeeds(timestamp);
+  }
+
+  /// Consumed once by the next joint realtime solve. Never enters the full graph.
+  void setMonocularDepthPriors(std::vector<MonocularDepthPrior> priors, bool ordinal) {
+    depthPriors_ = std::move(priors);
+    ordinalDepth_ = ordinal;
+  }
+
   /// \brief Write some debug information to csv file
   /// \param csvFilePrefix File Prefix vor csv files
   void writeLidarDebugStatisticsCsv(const std::string& csvFilePrefix);
@@ -822,6 +850,11 @@ private:
 
   // underlying graphs;
   ViGraphEstimator realtimeGraph_; ///< The realtime estimator.
+  std::vector<MonocularDepthPrior> depthPriors_;
+  bool ordinalDepth_ = false;
+  bool stableOrdering_ = false;
+  std::optional<MonocularViRefinement> refinement_;
+  MonocularViUncertainty measureMonocularVi();
   ViGraphEstimator fullGraph_; ///< The full grapf for asynchronous optimisation.
 
   std::atomic_bool needsFullGraphOptimisation_; ///< Do we need a full graph optimisation now?

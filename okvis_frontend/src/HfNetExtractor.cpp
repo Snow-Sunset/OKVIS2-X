@@ -1,9 +1,10 @@
 /**
- * OKVIS2-X - TensorRT HFNet local keypoint/descriptor & NetVLAD global descriptor extractor.
+ * OKVIS2-X - TensorRT HFNet, SuperPoint and LightGlue inference.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include <okvis/HfNetExtractor.hpp>
+#include "LightGlueMatcher.hpp"
 #include <okvis/DescriptorMatching.hpp>
 
 #include <algorithm>
@@ -22,7 +23,7 @@
 
 #ifdef OKVIS_USE_HFNET
 #include "HfNetCuda.hpp"
-#include <NvInfer.h>
+#include "TensorRtLogger.hpp"
 #include <cuda_runtime_api.h>
 #endif
 
@@ -31,23 +32,6 @@ namespace okvis {
 #ifdef OKVIS_USE_HFNET
 
 namespace {
-
-class TrtLogger final : public nvinfer1::ILogger {
- public:
-  void log(Severity severity, const char* msg) noexcept override {
-    switch (severity) {
-      case Severity::kINTERNAL_ERROR:
-      case Severity::kERROR:
-        LOG(ERROR) << "[HFNet-TRT] " << msg;
-        break;
-      case Severity::kWARNING:
-        LOG(WARNING) << "[HFNet-TRT] " << msg;
-        break;
-      default:
-        break;
-    }
-  }
-};
 
 size_t dataTypeSize(nvinfer1::DataType type) {
   switch (type) {
@@ -109,26 +93,25 @@ struct TrtEngineRunner {
     }
   }
 
-  bool load(const std::string& enginePath, TrtLogger& logger,
-            int desiredH, int desiredW) {
+  bool load(const std::string& enginePath, int desiredH, int desiredW) {
     std::ifstream file(enginePath, std::ios::binary | std::ios::ate);
     if (!file.good()) {
-      LOG(ERROR) << "HFNet TensorRT engine file not found: " << enginePath;
+      LOG(ERROR) << "TensorRT engine file not found: " << enginePath;
       return false;
     }
     const std::streamsize size = file.tellg();
     if (size <= 0) {
-      LOG(ERROR) << "HFNet TensorRT engine file is empty: " << enginePath;
+      LOG(ERROR) << "TensorRT engine file is empty: " << enginePath;
       return false;
     }
     file.seekg(0, std::ios::beg);
     std::vector<char> buffer(static_cast<size_t>(size));
     if (!file.read(buffer.data(), size)) {
-      LOG(ERROR) << "Failed to read HFNet TensorRT engine: " << enginePath;
+      LOG(ERROR) << "Failed to read TensorRT engine: " << enginePath;
       return false;
     }
 
-    runtime.reset(nvinfer1::createInferRuntime(logger));
+    runtime.reset(nvinfer1::createInferRuntime(tensorRtLogger()));
     if (!runtime) return false;
     engine.reset(runtime->deserializeCudaEngine(buffer.data(), buffer.size()));
     if (!engine) return false;
@@ -185,7 +168,7 @@ struct TrtEngineRunner {
     }
 
     if (inputIdx < 0) {
-      LOG(ERROR) << "HFNet TensorRT engine has no input tensor: " << enginePath;
+      LOG(ERROR) << "TensorRT engine has no input tensor: " << enginePath;
       return false;
     }
 
@@ -193,6 +176,10 @@ struct TrtEngineRunner {
     for (int i = 0; i < nbTensors; ++i) {
       auto& b = bindings[size_t(i)];
       b.dims = context->getTensorShape(b.name.c_str());
+      if (b.dims.nbDims < 0 || engine->getTensorFormat(b.name.c_str()) != nvinfer1::TensorFormat::kLINEAR) {
+        LOG(ERROR) << "Unsupported TensorRT I/O layout for " << b.name;
+        return false;
+      }
       size_t count = 1;
       for (int d = 0; d < b.dims.nbDims; ++d) {
         if (b.dims.d[d] <= 0) {
@@ -212,9 +199,7 @@ struct TrtEngineRunner {
         return false;
       }
     }
-    LOG(INFO) << "Loaded HFNet TensorRT engine " << enginePath
-              << " (input " << inputW << "x" << inputH
-              << (inputNchw ? " NCHW" : " NHWC") << ", " << nbTensors << " I/O tensors)";
+    LOG(INFO) << "Loaded TensorRT engine " << enginePath << " (" << nbTensors << " I/O tensors)";
     return true;
   }
 
@@ -227,13 +212,108 @@ struct TrtEngineRunner {
     }
     return -1;
   }
+
+  bool hasFloatImageInput() const {
+    const auto& input = bindings.at(inputIdx);
+    return input.dtype == nvinfer1::DataType::kFLOAT &&
+           input.elementCount == size_t(inputH) * inputW;
+  }
+
+  bool hasScoreMap(int index) const {
+    if (index < 0) return false;
+    const auto& b = bindings.at(index);
+    const auto& s = b.dims;
+    const int h = s.nbDims == 4 && s.d[1] == 1 ? 2 : 1;
+    return b.dtype == nvinfer1::DataType::kFLOAT &&
+           (s.nbDims == 3 || s.nbDims == 4) && s.d[0] == 1 &&
+           s.d[h] == inputH && s.d[h+1] == inputW &&
+           b.elementCount == size_t(inputH) * inputW;
+  }
+
+  bool hasDescriptorMap(int index) const {
+    if (index < 0) return false;
+    const auto& b = bindings.at(index);
+    const auto& s = b.dims;
+    return b.dtype == nvinfer1::DataType::kFLOAT && s.nbDims == 4 && s.d[0] == 1 &&
+           (s.d[1] == int(kHfNetDescriptorDim) || s.d[3] == int(kHfNetDescriptorDim));
+  }
 };
 
 }  // namespace
 
+struct LightGlueMatcher::Impl {
+  TrtEngineRunner runner;
+  std::vector<float> features;
+  cv::Mat scores;
+  int capacity = 0;
+  int output = -1;
+  float threshold = 0.f;
+};
+
+LightGlueMatcher::LightGlueMatcher(const std::string& path, int maxPoints, float threshold)
+    : impl_(std::make_unique<Impl>()) {
+  auto& r = impl_->runner;
+  if (!r.load(path, 0, 0)) throw std::runtime_error("Cannot load LightGlue engine: " + path);
+  impl_->output = r.findOutputBySubstring("assignment");
+  if (impl_->output < 0 || r.bindings.size() != 2)
+    throw std::runtime_error("Expected LightGlue features and assignment tensors");
+  const auto& input = r.bindings[r.inputIdx];
+  const auto& output = r.bindings[impl_->output];
+  const auto& shape = input.dims;
+  if (input.name != "features" || shape.nbDims != 3 || shape.d[0] != 2 || shape.d[2] != 259 ||
+      output.dims.nbDims != 2 || output.dims.d[0] != shape.d[1] || output.dims.d[1] != shape.d[1] ||
+      input.dtype != nvinfer1::DataType::kFLOAT || output.dtype != nvinfer1::DataType::kFLOAT ||
+      maxPoints <= 0 || maxPoints > shape.d[1]) {
+    throw std::runtime_error("Expected FP32 LightGlue [2,N,259] -> [N,N], N >= max_num_keypoints");
+  }
+  impl_->threshold = threshold;
+  impl_->capacity = int(shape.d[1]);
+  impl_->features.resize(input.elementCount);
+  impl_->scores.create(impl_->capacity, impl_->capacity, CV_32F);
+}
+
+std::vector<HfNetMatch> LightGlueMatcher::match(const cv::Size& size,
+    const std::vector<cv::KeyPoint>& previous, const cv::Mat& previousDescriptors,
+    const std::vector<cv::KeyPoint>& current, const cv::Mat& currentDescriptors) {
+  if (previous.empty() || current.empty()) return {};
+  auto& r = impl_->runner;
+  std::lock_guard<std::mutex> lock(r.mutex);
+  const int n = impl_->capacity;
+  const float scale = 2.f / std::max(size.width, size.height);
+  std::fill(impl_->features.begin(), impl_->features.end(), 0.f);
+  auto pack = [&](int side, const auto& keys, const cv::Mat& descriptors) {
+    if (keys.size() > size_t(n) || descriptors.rows != int(keys.size()) ||
+        !isHfNetDescriptorMat(descriptors)) throw std::runtime_error("Invalid LightGlue feature rows");
+    for (int i = 0; i < n; ++i) {
+      float* row = impl_->features.data() + (side * n + i) * 259;
+      if (i >= descriptors.rows) {
+        row[258] = -10000.f;  // Exclude padding from self/cross attention and assignment.
+        continue;
+      }
+      std::copy_n(descriptors.ptr<float>(i), 256, row);
+      row[256] = (keys[i].pt.x - size.width * .5f) * scale;
+      row[257] = (keys[i].pt.y - size.height * .5f) * scale;
+    }
+  };
+  pack(0, previous, previousDescriptors);
+  pack(1, current, currentDescriptors);
+  const auto& in = r.bindings[r.inputIdx];
+  const auto& out = r.bindings[impl_->output];
+  const bool submitted = cudaMemcpyAsync(in.devicePtr, impl_->features.data(), in.byteSize,
+      cudaMemcpyHostToDevice, r.stream) == cudaSuccess && r.context->enqueueV3(r.stream) &&
+      cudaMemcpyAsync(impl_->scores.data, out.devicePtr, out.byteSize,
+                      cudaMemcpyDeviceToHost, r.stream) == cudaSuccess;
+  if (cudaStreamSynchronize(r.stream) != cudaSuccess || !submitted)
+    throw std::runtime_error("LightGlue TensorRT inference failed");
+  auto matches = mutualAssignments(impl_->scores(cv::Rect(0, 0, int(current.size()), int(previous.size()))),
+                                   impl_->threshold);
+  LOG_EVERY_N(INFO, 100) << "LightGlue matches=" << matches.size() << " previous=" << previous.size()
+                         << " current=" << current.size() << " threshold=" << impl_->threshold;
+  return matches;
+}
+
 struct HfNetExtractor::Impl {
   HfNetConfig config;
-  TrtLogger logger;
   std::unique_ptr<TrtEngineRunner> localRunner;
   std::unique_ptr<TrtEngineRunner> globalRunner;
   int scoreOutputIdx = -1;
@@ -243,8 +323,7 @@ struct HfNetExtractor::Impl {
   explicit Impl(const HfNetConfig& cfg) : config(cfg) {
     if (!config.localEnginePath.empty()) {
       auto runner = std::make_unique<TrtEngineRunner>();
-      if (runner->load(config.localEnginePath, logger,
-                       config.inputHeight, config.inputWidth)) {
+      if (runner->load(config.localEnginePath, config.inputHeight, config.inputWidth)) {
         scoreOutputIdx = runner->findOutputBySubstring("DepthToSpace");
         if (scoreOutputIdx < 0) scoreOutputIdx = runner->findOutputBySubstring("scores_dense");
         descOutputIdx = runner->findOutputBySubstring("l2_normalize");
@@ -267,14 +346,24 @@ struct HfNetExtractor::Impl {
           }
         }
 
-        if (scoreOutputIdx >= 0 && descOutputIdx >= 0) {
+        if (config.superPoint) {
+          const auto& image = runner->bindings.at(runner->inputIdx);
+          if (image.name != "image" || !runner->inputNchw || !runner->hasDescriptorMap(descOutputIdx) ||
+              !runner->hasScoreMap(scoreOutputIdx))
+            throw std::runtime_error("Expected a SuperPoint engine from convert_superpoint_lightglue.py");
+          const auto& desc = runner->bindings.at(descOutputIdx).dims;
+          if (desc.d[1] != 256 || desc.d[2] * 8 != runner->inputH || desc.d[3] * 8 != runner->inputW)
+            throw std::runtime_error("SuperPoint descriptor map must have stride 8 and 256 channels");
+        }
+        if (runner->hasFloatImageInput() && runner->hasDescriptorMap(descOutputIdx) &&
+            runner->hasScoreMap(scoreOutputIdx)) {
           const char* setting = std::getenv("OKVIS_HFNET_CUDA");
           if (config.cudaPostprocessing.value_or(setting && std::string_view(setting) == "1")) {
             runner->cudaPostprocessor = std::make_unique<hfnet_cuda::Postprocessor>();
           }
           localRunner = std::move(runner);
         } else {
-          LOG(ERROR) << "HFNet local engine missing expected score/descriptor outputs: "
+          LOG(ERROR) << "Local TensorRT engine missing expected score/descriptor outputs: "
                      << config.localEnginePath;
         }
       }
@@ -282,7 +371,7 @@ struct HfNetExtractor::Impl {
 
     if (!config.globalEnginePath.empty()) {
       auto runner = std::make_unique<TrtEngineRunner>();
-      if (runner->load(config.globalEnginePath, logger, 480, 640)) {
+      if (runner->load(config.globalEnginePath, 480, 640)) {
         globalOutputIdx = runner->findOutputBySubstring("global_descriptor");
         if (globalOutputIdx < 0) {
           for (size_t i = 0; i < runner->bindings.size(); ++i) {
@@ -293,7 +382,9 @@ struct HfNetExtractor::Impl {
             }
           }
         }
-        if (globalOutputIdx >= 0) {
+        if (globalOutputIdx >= 0 && runner->hasFloatImageInput() &&
+            runner->bindings[globalOutputIdx].dtype == nvinfer1::DataType::kFLOAT &&
+            runner->bindings[globalOutputIdx].elementCount == kHfNetGlobalDim) {
           globalRunner = std::move(runner);
         } else {
           LOG(ERROR) << "HFNet global engine missing 4096-D global_descriptor output: "
@@ -346,6 +437,7 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
     return false;
   }
   if (!runner.context->enqueueV3(runner.stream)) {
+    cudaStreamSynchronize(runner.stream);
     return false;
   }
 
@@ -362,37 +454,12 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
     return submitted && status == cudaSuccess;
   };
 
-  // Parse score map dimensions.
-  int scoreH = runner.inputH;
-  int scoreW = runner.inputW;
-  if (scoreBinding.dims.nbDims == 4) {
-    if (scoreBinding.dims.d[1] == 1) {
-      scoreH = int(scoreBinding.dims.d[2]);
-      scoreW = int(scoreBinding.dims.d[3]);
-    } else {
-      scoreH = int(scoreBinding.dims.d[1]);
-      scoreW = int(scoreBinding.dims.d[2]);
-    }
-  } else if (scoreBinding.dims.nbDims == 3) {
-    scoreH = int(scoreBinding.dims.d[1]);
-    scoreW = int(scoreBinding.dims.d[2]);
-  }
-
-  // Parse descriptor map dimensions (NHWC [1, Hd, Wd, 256] or NCHW [1, 256, Hd, Wd]).
-  bool descNchw = false;
-  int descH = scoreH / 8;
-  int descW = scoreW / 8;
-  if (descBinding.dims.nbDims == 4) {
-    if (descBinding.dims.d[1] == int(kHfNetDescriptorDim)) {
-      descNchw = true;
-      descH = int(descBinding.dims.d[2]);
-      descW = int(descBinding.dims.d[3]);
-    } else {
-      descNchw = false;
-      descH = int(descBinding.dims.d[1]);
-      descW = int(descBinding.dims.d[2]);
-    }
-  }
+  // Input and dense score shapes were checked when loading the engines.
+  const int scoreH = runner.inputH;
+  const int scoreW = runner.inputW;
+  const bool descNchw = descBinding.dims.d[1] == int(kHfNetDescriptorDim);
+  const int descH = int(descBinding.dims.d[descNchw ? 2 : 1]);
+  const int descW = int(descBinding.dims.d[descNchw ? 3 : 2]);
 
   // 2D NMS on score map.
   const float threshold = impl_->config.keypointThreshold;
@@ -407,20 +474,14 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
     keypoints.emplace_back(x, y, kpScaleSize, -1.0f, score);
   };
   const hfnet_cuda::Maps maps{static_cast<const float*>(scoreBinding.devicePtr),
-      static_cast<const float*>(descBinding.devicePtr), scoreW, scoreH, descW, descH, descNchw};
-  const bool cudaLayout = scoreBinding.dtype == nvinfer1::DataType::kFLOAT
-      && descBinding.dtype == nvinfer1::DataType::kFLOAT
-      && scoreBinding.elementCount == size_t(scoreW) * scoreH
-      && descBinding.elementCount == size_t(descW) * descH * kHfNetDescriptorDim;
-  if (runner.cudaPostprocessor && !cudaLayout) {
-    LOG(WARNING) << "HFNet CUDA postprocessing requires FP32 score and descriptor maps.";
-    runner.cudaPostprocessor.reset();
-  }
+      static_cast<const float*>(descBinding.devicePtr), scoreW, scoreH, descW, descH, descNchw,
+      impl_->config.superPoint};
   if (runner.cudaPostprocessor) {
     hfnet_cuda::Postprocessor::Result output;
     if (runner.cudaPostprocessor->run(maps, threshold, nmsR, maxKeypoints,
             scaleX, scaleY, minDistancePx, runner.stream, output)) {
-      LOG_FIRST_N(INFO, 1) << "HFNet CUDA postprocessing active (GPU sort and greedy selection)";
+      LOG_FIRST_N(INFO, 1) << (impl_->config.superPoint ? "SuperPoint" : "HFNet")
+                           << " CUDA postprocessing active (GPU sort and greedy selection)";
       keypoints.reserve(output.count);
       descriptors.create(output.count, int(kHfNetDescriptorDim), CV_32FC1);
       if (output.count > 0) {
@@ -433,7 +494,7 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
       }
       return true;
     }
-    LOG(WARNING) << "HFNet CUDA postprocessing failed. Using CPU postprocessing.";
+    LOG(WARNING) << "CUDA feature postprocessing failed. Using CPU postprocessing.";
     runner.cudaPostprocessor.reset();
   }
   if (!copyOutputMaps()) return false;
@@ -520,9 +581,13 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
     addKeypoint(subX, subY, c.score);
 
     // Bilinear interpolation in descriptor feature map.
-    const float fx = std::clamp((subX + 0.5f) * descScaleX - 0.5f,
+    const float fx = std::clamp(impl_->config.superPoint
+                                ? (subX - 3.5f) * (descW - 1) / (scoreW - 4.5f)
+                                : (subX + 0.5f) * descScaleX - 0.5f,
                                 0.0f, float(descW - 1));
-    const float fy = std::clamp((subY + 0.5f) * descScaleY - 0.5f,
+    const float fy = std::clamp(impl_->config.superPoint
+                                ? (subY - 3.5f) * (descH - 1) / (scoreH - 4.5f)
+                                : (subY + 0.5f) * descScaleY - 0.5f,
                                 0.0f, float(descH - 1));
     const int x0 = int(std::floor(fx));
     const int y0 = int(std::floor(fy));
@@ -604,6 +669,15 @@ bool HfNetExtractor::extractGlobal(const cv::Mat& grayImage,
 
 #else
 
+struct LightGlueMatcher::Impl {};
+LightGlueMatcher::LightGlueMatcher(const std::string&, int, float) {
+  throw std::runtime_error("SuperPoint + LightGlue requires -DUSE_HFNET=ON (TensorRT)");
+}
+std::vector<HfNetMatch> LightGlueMatcher::match(const cv::Size&,
+    const std::vector<cv::KeyPoint>&, const cv::Mat&, const std::vector<cv::KeyPoint>&, const cv::Mat&) {
+  throw std::runtime_error("LightGlue was built without TensorRT");
+}
+
 struct HfNetExtractor::Impl {
   explicit Impl(const HfNetConfig&) {}
 };
@@ -631,5 +705,6 @@ HfNetExtractor::HfNetExtractor(const HfNetConfig& config)
     : impl_(std::make_unique<Impl>(config)) {}
 
 HfNetExtractor::~HfNetExtractor() = default;
+LightGlueMatcher::~LightGlueMatcher() = default;
 
 }  // namespace okvis

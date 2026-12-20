@@ -147,6 +147,13 @@ struct FrontendParameters {
   double track_max_gap = 0.5; ///< Reset image tracks after a larger image interval. [s]
   bool track_use_prediction = true; ///< VINS-style IMU-predicted 1-level LK initial flow with 3-level fallback.
   bool use_stereo_tracking = true; ///< VINS-style cam0->cam1 LK; cam1 inherits cam0 track IDs.
+  bool use_monocular_multiview = false; ///< Initialise single-camera tracks from the active window.
+  bool use_monocular_motion_filter = false; ///< Test temporal innovations against historical geometry.
+  std::string moge_model; ///< MoGe-2 ViT-S .engine or .onnx path. Empty disables learned depth.
+  int moge_tokens = 300; ///< ViT token budget per inference.
+  int moge_stride = 1; ///< Infer every Nth admitted frame, never reuse a stale image.
+  bool moge_depth_factors = false; ///< Add one-shot inverse-Z priors to learned seeds.
+  bool moge_ordinal = false; ///< Add sparse, temporally consistent inverse-depth order constraints.
   bool display_temporal_matches = false; ///< Show OpenCV temporal LK match window in a background thread.
   bool independent_tracking = true; ///< Separate online tracking from the sliding-window backend.
   int tracking_max_landmarks = 2000; ///< Maximum landmarks in an immutable tracking map snapshot.
@@ -154,6 +161,16 @@ struct FrontendParameters {
   double tracking_max_keyframe_interval = 0.25; ///< Maximum interval between backend candidates. [sensor s]
   double tracking_keyframe_translation = 0.5; ///< Translation requesting a backend candidate. [m]
   double tracking_keyframe_rotation = 0.15; ///< Rotation requesting a backend candidate. [rad]
+  std::string superpoint_engine; ///< SuperPoint dense scores and local 256-D descriptors.
+  std::string lightglue_engine; ///< Static, padded LightGlue matcher for successive monocular frames.
+  double lightglue_threshold = 0.1; ///< Minimum mutual assignment confidence.
+  bool lightglue_lk_refinement = false; ///< Refine accepted matches before backprojection.
+  int lightglue_lk_window = 15; ///< Odd window width for single-level refinement.
+  double lightglue_lk_max_correction = 2.; ///< Maximum displacement from the detection [px].
+  double superpoint_pixel_sigma = 1.; ///< Reprojection noise for raw detections [px].
+  double lightglue_lk_pixel_sigma = 1.; ///< Reprojection noise after successful refinement [px].
+  bool useSuperPoint() const { return !superpoint_engine.empty(); }
+  bool useDeepFeatures() const { return use_hfnet || useSuperPoint(); }
   bool use_hfnet = false; ///< Use HFNet TensorRT deep keypoints, 256-D descriptors, and 4096-D loop closure.
   std::string hfnet_local_engine = ""; ///< Path to TensorRT .engine built from hfnet_full_local.onnx.
   std::string hfnet_global_engine = ""; ///< Path to TensorRT .engine built from hfnet-onnx-float/hfnet.onnx.
@@ -187,6 +204,7 @@ struct EstimatorParameters {
   double p_dbow; ///< Match threshold for dBoW -- unfortunately this varies with setups.
   double drift_percentage_heuristic; ///< % allowed drift in loop closures rel. to dist. travelled.
   // DRT-l + short-window VI-BA initialization settings (optional in YAML; defaults active when IMU is used).
+  bool monocular_vi_refinement = false; ///< Local observability gates and staged VI refinement.
   bool use_drt_init = true; ///< Use DRT-l + short-window VI-BA initializer before first graph state.
   bool drt_strict_parity = false; ///< Official DRT-l parity mode (cam0 only, b_a=0, no stereo rescue).
   bool drt_allow_static_stereo_handoff = true; ///< Fast stereo handoff after verified stationary calibration.

@@ -5,6 +5,7 @@
 #include <okvis/Frame.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -15,7 +16,7 @@
 
 namespace okvis {
 namespace {
-constexpr uint64_t kMagic = 0x4f4b5646524d3032ULL; // OKVFRM02; same-build session format.
+constexpr uint64_t kMagic = 0x4f4b5646524d3033ULL; // OKVFRM03; same-build session format.
 constexpr uint64_t kMaxArrayBytes = 512ULL * 1024 * 1024;
 
 template<class T> void put(std::ostream& out, const T& value) {
@@ -88,18 +89,22 @@ void getBools(std::istream& in, std::vector<bool>& values) {
 }
 void putTracks(std::ostream& out, const std::vector<FeatureTrack>& tracks) {
   put(out, uint64_t(tracks.size()));
-  for (const auto& track : tracks) { put(out, track.id); put(out, track.length); }
+  for (const auto& track : tracks) {
+    put(out, track.id); put(out, track.length); put(out, track.pixelSigma);
+  }
 }
 void getTracks(std::istream& in, std::vector<FeatureTrack>& tracks) {
   uint64_t count;
   get(in, count);
-  constexpr uint64_t bytesPerTrack = sizeof(uint64_t) + sizeof(uint32_t);
+  constexpr uint64_t bytesPerTrack = sizeof(uint64_t) + sizeof(uint32_t) + sizeof(double);
   if (count > kMaxArrayBytes / sizeof(FeatureTrack))
     throw std::runtime_error("Oversized track vector in frame archive");
   checkRemaining(in, count * bytesPerTrack);
   tracks.resize(count);
   for (auto& track : tracks) {
-    get(in, track.id); get(in, track.length);
+    get(in, track.id); get(in, track.length); get(in, track.pixelSigma);
+    if (!std::isfinite(track.pixelSigma) || track.pixelSigma < 0.)
+      throw std::runtime_error("Invalid pixel noise in frame archive");
     if ((track.id == 0) != (track.length == 0))
       throw std::runtime_error("Invalid track identity/length in frame archive");
   }

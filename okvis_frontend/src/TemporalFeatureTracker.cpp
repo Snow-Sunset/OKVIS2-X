@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <okvis/TemporalFeatureTracker.hpp>
+#include "LightGlueMatcher.hpp"
+#include "LightGlueRefinement.hpp"
 #include <okvis/DescriptorMatching.hpp>
 
+#include <glog/logging.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -213,6 +216,14 @@ void showTemporalMatches(const cv::Mat& previousImage,
 }
 }
 
+TemporalFeatureTracker::TemporalFeatureTracker(const FrontendParameters& parameters, size_t cameraIndex)
+    : parameters_(parameters), cameraIndex_(cameraIndex) {
+  if (parameters.useSuperPoint()) {
+    lightGlue_ = std::make_shared<LightGlueMatcher>(parameters.lightglue_engine,
+        parameters.max_num_keypoints, float(parameters.lightglue_threshold));
+  }
+}
+
 void TemporalFeatureTracker::reset() {
   previousImage_.release();
   previousPyramid_.clear();
@@ -283,7 +294,8 @@ std::vector<cv::KeyPoint> TemporalFeatureTracker::trackStereo(
 }
 
 std::vector<cv::KeyPoint> TemporalFeatureTracker::propose(
-    const cv::Mat& image, const Time& timestamp, const Predictor& predictor) {
+    const cv::Mat& image, const Time& timestamp, const Predictor& predictor,
+    const PredictionHints* hints) {
   if (image.type() != CV_8UC1 || image.empty())
     throw std::invalid_argument("Temporal tracking requires a nonempty CV_8UC1 image");
   if (!previousImage_.empty() && (image.size() != previousImage_.size()
@@ -311,9 +323,15 @@ std::vector<cv::KeyPoint> TemporalFeatureTracker::propose(
   newPoints = oldPoints;
   if (predictor) {
     for (size_t i = 0; i < previousTracks_.size(); ++i) {
-      const auto point = trackPoints_.find(previousTracks_[i].id);
+      const auto id = previousTracks_[i].id;
+      const auto point = trackPoints_.find(id);
+      const Eigen::Vector3d* prediction = point == trackPoints_.end() ? nullptr : &point->second;
+      if (!prediction && hints && hints->timestamp == previousTime_) {
+        const auto hint = hints->points.find(id);
+        if (hint != hints->points.end()) prediction = &hint->second;
+      }
       cv::Point2f predicted;
-      if (point == trackPoints_.end() || !predictor(point->second, &predicted)
+      if (!prediction || !predictor(*prediction, &predicted)
           || !inImage(predicted, image)) continue;
       newPoints[i] = predicted;
       hasPrediction = true;
@@ -412,12 +430,69 @@ std::vector<FeatureTrack> TemporalFeatureTracker::commit(
   return tracks;
 }
 
+size_t refineLightGlueMatches(const cv::Mat& previous, const cv::Mat& current,
+                             const std::vector<cv::KeyPoint>& previousMeasurements,
+                             const std::vector<HfNetMatch>& matches,
+                             const FrontendParameters& params,
+                             std::vector<cv::KeyPoint>& measurements,
+                             std::vector<FeatureTrack>& tracks) {
+  if (previous.empty() || previous.size() != current.size() || previous.type() != CV_8UC1 ||
+      current.type() != CV_8UC1 || measurements.size() != tracks.size()) return 0;
+  std::vector<cv::Point2f> from, to;
+  std::vector<size_t> indices;
+  from.reserve(matches.size());
+  to.reserve(matches.size());
+  indices.reserve(matches.size());
+  for (const auto& match : matches) {
+    const size_t i = size_t(match.queryIdx), j = size_t(match.trainIdx);
+    if (i >= previousMeasurements.size() || j >= measurements.size() ||
+        !inImage(previousMeasurements[i].pt, previous) || !inImage(measurements[j].pt, current))
+      continue;
+    from.push_back(previousMeasurements[i].pt);
+    to.push_back(measurements[j].pt);
+    indices.push_back(j);
+  }
+  if (from.empty()) return 0;
+  const cv::Size window(params.lightglue_lk_window, params.lightglue_lk_window);
+  std::vector<uchar> forward, reverse;
+  cv::calcOpticalFlowPyrLK(previous, current, from, to, forward, cv::noArray(),
+                           window, 0, lkCriteria(), cv::OPTFLOW_USE_INITIAL_FLOW);
+  // Do not pass invalid coordinates to the reverse flow.
+  size_t kept = 0;
+  for (size_t i = 0; i < from.size(); ++i) {
+    if (!forward[i] || !inImage(to[i], current) ||
+        cv::norm(to[i] - measurements[indices[i]].pt) > params.lightglue_lk_max_correction)
+      continue;
+    from[kept] = from[i];
+    to[kept] = to[i];
+    indices[kept++] = indices[i];
+  }
+  if (!kept) return 0;
+  from.resize(kept);
+  to.resize(kept);
+  auto back = from;
+  cv::calcOpticalFlowPyrLK(current, previous, to, back, reverse, cv::noArray(),
+                           window, 0, lkCriteria(), cv::OPTFLOW_USE_INITIAL_FLOW);
+  size_t refined = 0;
+  for (size_t i = 0; i < kept; ++i) {
+    if (!reverse[i] || !inImage(back[i], previous) ||
+        cv::norm(back[i] - from[i]) > params.track_max_fb_error) continue;
+    measurements[indices[i]].pt = to[i];
+    tracks[indices[i]].pixelSigma = params.lightglue_lk_pixel_sigma;
+    ++refined;
+  }
+  return refined;
+}
+
 std::vector<FeatureTrack> TemporalFeatureTracker::trackByDescriptors(
     const cv::Mat& image, const Time& timestamp,
     const std::vector<cv::KeyPoint>& currentKeypoints,
     const cv::Mat& currentDescriptors,
     double maxL2Distance,
-    const Predictor& predictor) {
+    const Predictor& predictor,
+    std::vector<cv::KeyPoint>* measurements) {
+  if (measurements) *measurements = currentKeypoints;
+  const bool refine = lightGlue_ && parameters_.lightglue_lk_refinement && measurements;
   if (!previousImage_.empty() && (image.size() != previousImage_.size()
       || timestamp <= previousTime_
       || (timestamp - previousTime_).toSec() > parameters_.track_max_gap)) {
@@ -425,39 +500,54 @@ std::vector<FeatureTrack> TemporalFeatureTracker::trackByDescriptors(
   }
 
   std::vector<FeatureTrack> tracks(currentKeypoints.size());
+  if (lightGlue_)
+    for (auto& track : tracks) track.pixelSigma = parameters_.superpoint_pixel_sigma;
   std::vector<cv::KeyPoint> matchedVis;
 
   if (!previousImage_.empty() && !previousKeypoints_.empty() &&
       isHfNetDescriptorMat(previousDescriptors_) &&
       isHfNetDescriptorMat(currentDescriptors) &&
       !currentKeypoints.empty()) {
-    std::vector<cv::Point2f> predictedPts;
-    predictedPts.reserve(previousKeypoints_.size());
-    bool anyPredicted = false;
-    for (size_t i = 0; i < previousKeypoints_.size(); ++i) {
-      cv::Point2f pt = previousKeypoints_[i].pt;
-      if (predictor && i < previousTracks_.size()) {
-        const auto found = trackPoints_.find(previousTracks_[i].id);
-        cv::Point2f proj;
-        if (found != trackPoints_.end() && predictor(found->second, &proj) && inImage(proj, image)) {
-          pt = proj;
-          anyPredicted = true;
+    std::vector<HfNetMatch> matches;
+    if (lightGlue_) {
+      matches = lightGlue_->match(image.size(), previousKeypoints_, previousDescriptors_,
+                                  currentKeypoints, currentDescriptors);
+    } else {
+      std::vector<cv::Point2f> predictedPts;
+      predictedPts.reserve(previousKeypoints_.size());
+      bool anyPredicted = false;
+      for (size_t i = 0; i < previousKeypoints_.size(); ++i) {
+        cv::Point2f pt = previousKeypoints_[i].pt;
+        if (predictor && i < previousTracks_.size()) {
+          const auto found = trackPoints_.find(previousTracks_[i].id);
+          cv::Point2f proj;
+          if (found != trackPoints_.end() && predictor(found->second, &proj) && inImage(proj, image)) {
+            pt = proj;
+            anyPredicted = true;
+          }
         }
+        predictedPts.push_back(pt);
       }
-      predictedPts.push_back(pt);
-    }
 
-    // Spatial gate speeds up matching and rejects repetitive-texture mismatches;
-    // fall back to unconstrained mutual-NN if rapid motion moves features outside 150 px.
-    constexpr float kTemporalSearchRadiusPx = 150.0f;
-    auto matches = matchHfNetDescriptors(
-        previousDescriptors_, currentDescriptors, float(maxL2Distance), 0.85f,
-        &predictedPts, &currentKeypoints, kTemporalSearchRadiusPx);
-    if (matches.size() < 15 && !anyPredicted) {
+      // Spatial gate speeds up matching and rejects repetitive-texture mismatches;
+      // fall back to unconstrained mutual-NN if rapid motion moves features outside 150 px.
+      constexpr float kTemporalSearchRadiusPx = 150.0f;
       matches = matchHfNetDescriptors(
-          previousDescriptors_, currentDescriptors, float(maxL2Distance), 0.85f);
+          previousDescriptors_, currentDescriptors, float(maxL2Distance), 0.85f,
+          &predictedPts, &currentKeypoints, kTemporalSearchRadiusPx);
+      if (matches.size() < 15 && !anyPredicted) {
+        matches = matchHfNetDescriptors(
+            previousDescriptors_, currentDescriptors, float(maxL2Distance), 0.85f);
+      }
     }
 
+    // Refine from the original detector locations independently for each pair.
+    // Feeding a correction back into the next patch would compound drift.
+    if (refine) {
+      const auto count = refineLightGlueMatches(previousImage_, image, previousKeypoints_,
+                                                matches, parameters_, *measurements, tracks);
+      LOG_EVERY_N(INFO, 100) << "LightGlue LK refined=" << count << " matched=" << matches.size();
+    }
     matchedVis.reserve(matches.size());
     for (const auto& m : matches) {
       if (m.queryIdx < 0 || size_t(m.queryIdx) >= previousTracks_.size() ||
@@ -465,9 +555,11 @@ std::vector<FeatureTrack> TemporalFeatureTracker::trackByDescriptors(
       FeatureTrack track = previousTracks_[size_t(m.queryIdx)];
       if (track.length != std::numeric_limits<uint32_t>::max()) ++track.length;
       track.association = FeatureAssociation::None;
+      // A track may alternate between refined and raw observations.
+      track.pixelSigma = tracks[size_t(m.trainIdx)].pixelSigma;
       tracks[size_t(m.trainIdx)] = track;
 
-      cv::KeyPoint visKp = currentKeypoints[size_t(m.trainIdx)];
+      cv::KeyPoint visKp = (refine ? *measurements : currentKeypoints)[size_t(m.trainIdx)];
       visKp.class_id = m.queryIdx;
       matchedVis.push_back(visKp);
     }

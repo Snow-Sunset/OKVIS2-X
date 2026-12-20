@@ -16,7 +16,7 @@ endif()
 if(USE_NN AND NOT Torch_FOUND)
   find_package(Torch REQUIRED)
 endif()
-if(USE_HFNET)
+if(USE_HFNET OR USE_MOGE_TRT)
   find_package(CUDAToolkit REQUIRED)
   find_path(TENSORRT_INCLUDE_DIR NvInfer.h
     HINTS ${TensorRT_ROOT} $ENV{TensorRT_ROOT} /usr/include/x86_64-linux-gnu /usr/local/TensorRT/include /opt/TensorRT/include
@@ -25,9 +25,9 @@ if(USE_HFNET)
     HINTS ${TensorRT_ROOT} $ENV{TensorRT_ROOT} /usr/lib/x86_64-linux-gnu /usr/local/TensorRT/lib /opt/TensorRT/lib
     PATH_SUFFIXES lib lib64)
   if(NOT TENSORRT_INCLUDE_DIR OR NOT TENSORRT_LIBRARY)
-    message(FATAL_ERROR "USE_HFNET=ON requires TensorRT (NvInfer.h and libnvinfer). Set -DTensorRT_ROOT=/path/to/TensorRT or install libnvinfer-dev.")
+    message(FATAL_ERROR "TensorRT required (NvInfer.h and libnvinfer). Set -DTensorRT_ROOT=/path/to/TensorRT or install libnvinfer-dev.")
   endif()
-  message(STATUS "HFNet TensorRT enabled: include=${TENSORRT_INCLUDE_DIR}, lib=${TENSORRT_LIBRARY}")
+  message(STATUS "TensorRT enabled: include=${TENSORRT_INCLUDE_DIR}, lib=${TENSORRT_LIBRARY}")
 endif()
 
 set(LIB_NAME okvis_frontend)
@@ -50,6 +50,9 @@ add_library(${LIB_NAME}
   src/FrontendPlaceRecognition.cpp
   src/HfNetExtractor.cpp
   src/TrackingFrontend.cpp
+  src/MonocularTriangulation.cpp
+  src/MonocularDepth.cpp
+  src/MogeInference.cpp
   src/TemporalFeatureTracker.cpp
   src/TemporalMatching.cpp
   src/ViInitializer.cpp
@@ -91,6 +94,24 @@ target_compile_options(${LIB_NAME}
   PRIVATE
     ${OKVIS_PRIVATE_CXX_FLAGS}
 )
+if(USE_MOGE_TRT)
+  target_sources(${LIB_NAME} PRIVATE src/MogeTensorRT.cpp)
+  target_compile_definitions(${LIB_NAME} PRIVATE OKVIS_USE_MOGE_TRT)
+  target_include_directories(${LIB_NAME} SYSTEM PRIVATE ${TENSORRT_INCLUDE_DIR})
+  target_link_libraries(${LIB_NAME} PRIVATE ${TENSORRT_LIBRARY} CUDA::cudart)
+endif()
+if(USE_MOGE)
+  find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
+    HINTS ${ONNXRUNTIME_ROOT} ENV ONNXRUNTIME_ROOT PATH_SUFFIXES include include/onnxruntime/core/session)
+  find_library(ONNXRUNTIME_LIBRARY onnxruntime
+    HINTS ${ONNXRUNTIME_ROOT} ENV ONNXRUNTIME_ROOT PATH_SUFFIXES lib lib64)
+  if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
+    message(FATAL_ERROR "USE_MOGE=ON requires the ONNX Runtime C++ SDK. Set ONNXRUNTIME_ROOT.")
+  endif()
+  target_compile_definitions(${LIB_NAME} PRIVATE OKVIS_USE_MOGE)
+  target_include_directories(${LIB_NAME} SYSTEM PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+  target_link_libraries(${LIB_NAME} PRIVATE ${ONNXRUNTIME_LIBRARY})
+endif()
 if(USE_NN)
   target_compile_definitions(${LIB_NAME} PUBLIC OKVIS_USE_NN C10_USE_GLOG)
   target_compile_options(${LIB_NAME} PUBLIC ${TORCH_CXX_FLAGS})

@@ -8,9 +8,11 @@
 #include <opencv2/features2d.hpp>
 #include <functional>
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace okvis {
+class LightGlueMatcher;
 
 /// Per-camera image tracking state. No backend graph or mutable MultiFrame is retained.
 /// propose()/commit() bracket descriptor extraction, which may delete/reorder keypoints.
@@ -24,11 +26,16 @@ class TemporalFeatureTracker {
  public:
   /// Projects a world point into the current image with the predicted camera pose.
   using Predictor = std::function<bool(const Eigen::Vector3d& p_W, cv::Point2f* pixel)>;
+  /// Short-lived estimates, usable only for the flow from this exact image.
+  struct PredictionHints {
+    Time timestamp;
+    std::map<uint64_t, Eigen::Vector3d> points;
+  };
 
-  explicit TemporalFeatureTracker(const FrontendParameters& parameters, size_t cameraIndex = 0)
-      : parameters_(parameters), cameraIndex_(cameraIndex) {}
+  explicit TemporalFeatureTracker(const FrontendParameters& parameters, size_t cameraIndex = 0);
   std::vector<cv::KeyPoint> propose(const cv::Mat& image, const Time& timestamp,
-                                    const Predictor& predictor = Predictor());
+                                    const Predictor& predictor = Predictor(),
+                                    const PredictionHints* hints = nullptr);
   std::vector<FeatureTrack> commit(const cv::Mat& image, const Time& timestamp,
                                  const std::vector<cv::KeyPoint>& describedKeypoints);
   void reset();
@@ -59,13 +66,15 @@ class TemporalFeatureTracker {
                                                double maxRoundTripError);
 
   /// Descriptor-based temporal tracking (e.g., HFNet 256-D float32 descriptors)
-  /// replacing LK optical flow while preserving FeatureTrack{id, length} semantics.
+  /// Raw detections always stay aligned with descriptor rows for the next match.
+  /// If requested, measurements contains the coordinates to backproject this frame.
   std::vector<FeatureTrack> trackByDescriptors(
       const cv::Mat& image, const Time& timestamp,
       const std::vector<cv::KeyPoint>& currentKeypoints,
       const cv::Mat& currentDescriptors,
       double maxL2Distance,
-      const Predictor& predictor = Predictor());
+      const Predictor& predictor = Predictor(),
+      std::vector<cv::KeyPoint>* measurements = nullptr);
 
   /// Descriptor-based left-to-right stereo matching (e.g., HFNet 256-D float32).
   /// Returns rightToLeft of size rightKeypoints.size() (-1 if unmatched).
@@ -77,6 +86,7 @@ class TemporalFeatureTracker {
       double maxL2Distance);
 
  private:
+  std::shared_ptr<LightGlueMatcher> lightGlue_;
   FrontendParameters parameters_;
   size_t cameraIndex_;
   cv::Mat previousImage_;

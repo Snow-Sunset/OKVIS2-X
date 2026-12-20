@@ -445,6 +445,32 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
                       "use_stereo_tracking must be a boolean")
     parseEntry(frontendNode, "use_stereo_tracking", viParameters_.frontend.use_stereo_tracking);
   }
+  viParameters_.frontend.moge_model.clear();
+  if (!frontendNode["moge_model"].empty())
+    parseEntry(frontendNode, "moge_model", viParameters_.frontend.moge_model);
+  readPositiveInteger("moge_tokens", frontendDefaults.moge_tokens, viParameters_.frontend.moge_tokens);
+  readPositiveInteger("moge_stride", frontendDefaults.moge_stride, viParameters_.frontend.moge_stride);
+  const auto readSwitch = [&](const char* name, bool fallback, bool& value) {
+    value = fallback;
+    const auto node = frontendNode[name];
+    if (node.empty()) return;
+    OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                      name << " must be a boolean")
+    parseEntry(frontendNode, name, value);
+  };
+  auto& frontend = viParameters_.frontend;
+  readSwitch("use_monocular_multiview", frontendDefaults.use_monocular_multiview,
+             frontend.use_monocular_multiview);
+  readSwitch("use_monocular_motion_filter", frontendDefaults.use_monocular_motion_filter,
+             frontend.use_monocular_motion_filter);
+  readSwitch("moge_depth_factors", frontendDefaults.moge_depth_factors, frontend.moge_depth_factors);
+  readSwitch("moge_ordinal", frontendDefaults.moge_ordinal, frontend.moge_ordinal);
+  OKVIS_ASSERT_TRUE(Exception, !frontend.moge_ordinal || frontend.moge_depth_factors,
+                    "moge_ordinal requires moge_depth_factors")
+  OKVIS_ASSERT_TRUE(Exception, (frontend.moge_model.empty() && !frontend.use_monocular_motion_filter) ||
+      (viParameters_.frontend.use_temporal_tracking && viParameters_.frontend.use_monocular_multiview
+       && viParameters_.nCameraSystem.numUsedCameras() == 1),
+      "MoGe and the motion filter require one active camera, use_temporal_tracking and use_monocular_multiview")
   viParameters_.frontend.use_hfnet = frontendDefaults.use_hfnet;
   if (!frontendNode["use_hfnet"].empty()) {
     const auto node = frontendNode["use_hfnet"];
@@ -473,6 +499,44 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
   readPositiveReal("hfnet_loop_threshold", frontendDefaults.hfnet_loop_threshold,
                    viParameters_.frontend.hfnet_loop_threshold);
 
+  frontend.superpoint_engine.clear();
+  frontend.lightglue_engine.clear();
+  if (!frontendNode["superpoint_engine"].empty())
+    parseEntry(frontendNode, "superpoint_engine", frontend.superpoint_engine);
+  if (!frontendNode["lightglue_engine"].empty())
+    parseEntry(frontendNode, "lightglue_engine", frontend.lightglue_engine);
+  readPositiveReal("lightglue_threshold", frontendDefaults.lightglue_threshold, frontend.lightglue_threshold);
+  readSwitch("lightglue_lk_refinement", frontendDefaults.lightglue_lk_refinement,
+             frontend.lightglue_lk_refinement);
+  OKVIS_ASSERT_TRUE(Exception, !frontend.lightglue_lk_refinement || frontend.useSuperPoint(),
+                    "lightglue_lk_refinement requires SuperPoint + LightGlue")
+  readPositiveInteger("lightglue_lk_window", frontendDefaults.lightglue_lk_window,
+                      frontend.lightglue_lk_window);
+  OKVIS_ASSERT_TRUE(Exception, frontend.lightglue_lk_window >= 3 && frontend.lightglue_lk_window % 2 == 1,
+                    "lightglue_lk_window must be odd and at least 3")
+  readPositiveReal("lightglue_lk_max_correction", frontendDefaults.lightglue_lk_max_correction,
+                   frontend.lightglue_lk_max_correction);
+  readPositiveReal("superpoint_pixel_sigma", frontendDefaults.superpoint_pixel_sigma,
+                   frontend.superpoint_pixel_sigma);
+  readPositiveReal("lightglue_lk_pixel_sigma", frontend.superpoint_pixel_sigma,
+                   frontend.lightglue_lk_pixel_sigma);
+  OKVIS_ASSERT_TRUE(Exception, frontend.useSuperPoint() == !frontend.lightglue_engine.empty(),
+                    "Set both superpoint_engine and lightglue_engine")
+  OKVIS_ASSERT_TRUE(Exception, frontend.lightglue_threshold < 1., "lightglue_threshold must be in (0,1)")
+  if (frontend.useSuperPoint()) {
+    // LightGlue supplies the match. Extra IMU gating of temporal
+    // bindings is opt-in, so existing LightGlue profiles retain the normal gate.
+    if (frontendNode["track_use_prediction"].empty()) frontend.track_use_prediction = false;
+    OKVIS_ASSERT_TRUE(Exception, !frontend.use_hfnet && frontend.use_temporal_tracking &&
+        viParameters_.nCameraSystem.numUsedCameras() == 1,
+        "SuperPoint + LightGlue requires one camera, temporal tracking and HFNet disabled")
+    readPositiveReal("superpoint_keypoint_threshold", 0.0005, frontend.hfnet_keypoint_threshold);
+    readPositiveInteger("superpoint_nms_radius", 4, frontend.hfnet_nms_radius);
+    readPositiveReal("superpoint_map_threshold", 0.7, frontend.hfnet_matching_threshold);
+    OKVIS_ASSERT_TRUE(Exception, frontend.hfnet_matching_threshold <= 2.,
+                      "superpoint_map_threshold is an L2 distance and must not exceed 2")
+  }
+
   // Parameters regarding the estimator.
   const auto estimatorNode = file["estimator_parameters"];
   const EstimatorParameters estimatorDefaults{};
@@ -498,6 +562,8 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.estimator.num_imu_frames);
   parseEntry(file["estimator_parameters"], "do_loop_closures",
              viParameters_.estimator.do_loop_closures);
+  OKVIS_ASSERT_TRUE(Exception, !frontend.useSuperPoint() || !viParameters_.estimator.do_loop_closures,
+                    "SuperPoint + LightGlue has no global retrieval model. Disable do_loop_closures.")
   parseEntry(file["estimator_parameters"], "do_final_ba",
              viParameters_.estimator.do_final_ba);
   parseEntry(file["estimator_parameters"], "enforce_realtime",
@@ -518,6 +584,18 @@ void ViParametersReader::readConfigFile(const std::string& filename) {
              viParameters_.estimator.p_dbow);
   parseEntry(file["estimator_parameters"], "drift_percentage_heuristic",
              viParameters_.estimator.drift_percentage_heuristic);
+  auto& refinement = viParameters_.estimator.monocular_vi_refinement;
+  refinement = estimatorDefaults.monocular_vi_refinement;
+  if (!estimatorNode["monocular_vi_refinement"].empty()) {
+    const auto node = estimatorNode["monocular_vi_refinement"];
+    OKVIS_ASSERT_TRUE(Exception, !node.isInt() || int(node) == 0 || int(node) == 1,
+                      "monocular_vi_refinement must be a boolean")
+    parseEntry(estimatorNode, "monocular_vi_refinement", refinement);
+  }
+  OKVIS_ASSERT_TRUE(Exception, !refinement || (viParameters_.imu.use &&
+      viParameters_.nCameraSystem.numCameras() == 1 &&
+      !viParameters_.camera.online_calibration.do_extrinsics),
+      "monocular_vi_refinement requires one camera, fixed extrinsics and IMU")
   viParameters_.estimator.use_drt_init = estimatorDefaults.use_drt_init;
   if (!estimatorNode["use_drt_init"].empty())
     parseEntry(estimatorNode, "use_drt_init", viParameters_.estimator.use_drt_init);

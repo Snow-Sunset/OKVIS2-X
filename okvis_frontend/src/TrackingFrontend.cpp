@@ -207,7 +207,8 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
             || (pixel - projection).squaredNorm() > searchRadiusSq) continue;
         Observation observation;
         observation.camera = camera; observation.keypoint = k; observation.point = point->second;
-        observation.pixel = pixel; observation.information = 64.0 / (size * size);
+        observation.pixel = pixel;
+        observation.information = track.reprojectionInformation(size);
         observation.association = FeatureAssociation::TemporalTrack;
         proposals.push_back(observation);
         linkedKeypoints.insert(k); linkedPoints.insert(point->second);
@@ -289,7 +290,7 @@ AlignedVector<Observation> findMatches(const MultiFrame& frame,
       frame.getKeypoint(camera, bestIndex, match.pixel);
       double size = 1.0;
       frame.getKeypointSize(camera, bestIndex, size);
-      match.information = 64.0 / (size * size);
+      match.information = frame.featureTrack(camera, bestIndex).reprojectionInformation(size);
       proposals.push_back(match);
     }
   }

@@ -20,10 +20,11 @@ std::ostream& operator<<(std::ostream& out, const FrameTimings& timings) {
 }
 
 void FrameTimings::logHfNetFeatures(std::uint64_t timestampNs, std::size_t camera,
-                                   bool prefetched, TimePoint startedAt) const {
+                                   bool prefetched, TimePoint startedAt, bool superPoint) const {
   if (!enabled_) return;
   const double elapsedMs = milliseconds(now() - startedAt);
-  LOG(INFO) << kPrefix << "phase=features extractor=hfnet timestamp_ns=" << timestampNs
+  LOG(INFO) << kPrefix << "phase=features extractor="
+            << (superPoint ? "superpoint_lightglue" : "hfnet") << " timestamp_ns=" << timestampNs
             << " camera=" << camera << " prefetched=" << prefetched
             << " features_ms=" << elapsedMs << *this;
 }

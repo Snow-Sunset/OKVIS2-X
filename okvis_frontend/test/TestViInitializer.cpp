@@ -170,6 +170,11 @@ void commitAndVerifyBackend(const okvis::ViParameters& params,
                             const okvis::ViInitializer::Output& initOut,
                             const okvis::ImuMeasurementDeque& imu) {
   okvis::ViSlamBackend backend;
+  const bool mono = params.nCameraSystem.numCameras() == 1;
+  if (mono) {
+    backend.configureMonocularVi(true, true);
+    check(!backend.allowMonocularDepthSeeds(0.), "Depth accepted before scale validation");
+  }
   backend.addImu(params.imu);
   for (size_t i = 0; i < params.nCameraSystem.numCameras(); ++i) {
     backend.addCamera(params.camera);
@@ -181,6 +186,15 @@ void commitAndVerifyBackend(const okvis::ViParameters& params,
 
   std::vector<okvis::StateId> updated;
   backend.optimiseRealtimeGraph(6, updated, 1, false, false, /*isInitialised=*/true);
+  if (mono) {
+    check(!backend.allowMonocularDepthSeeds(initOut.frames.back()->timestamp().toSec()),
+          "Depth admitted from a single window");
+    check(backend.speedAndBias(backend.currentStateId()).allFinite(), "Nonfinite guarded bias");
+    // Re-solve the same frame after removing the temporary subset manifold.
+    backend.configureMonocularVi(true, false);
+    backend.optimiseRealtimeGraph(2, updated, 1, false, false, true);
+    check(backend.speedAndBias(backend.currentStateId()).allFinite(), "Bias guard not released");
+  }
   std::set<okvis::StateId> affected;
   check(backend.applyStrategy(size_t(params.estimator.num_keyframes),
                               size_t(params.estimator.num_loop_closure_frames),

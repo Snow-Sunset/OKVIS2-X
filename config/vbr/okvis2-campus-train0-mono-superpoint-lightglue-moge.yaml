@@ -1,0 +1,125 @@
+%YAML:1.0
+# VBR campus_train0. Left camera and /imu/data only. Run from the repository root.
+# SuperPoint + LightGlue + LK refinement and MoGe-2. Calibration from okvis2-lidar-driving.yaml.
+cameras:
+  - T_SC: [0.0119141292438965, -0.000945065440359438, 0.99992857763726, 0.0879708589133336,
+      -0.999869806417975, -0.0108942944723105, 0.0119031324293728, 0.239589670676148,
+      0.0108822671369679, -0.999940208812139, -0.00107473843126882, -0.0776205608408237,
+      0.0, 0.0, 0.0, 1.0]
+    image_dimension: [1388, 700]
+    distortion_coefficients: [-0.10572495, 0.2426826, -0.00141098, -0.00577569]
+    distortion_type: radialtangential
+    focal_length: [1282.79698152, 1283.56137502]
+    principal_point: [683.48271639, 345.04730772]
+    cam_model: pinhole
+    camera_type: gray
+    mapping: false
+    mapping_rectification: false
+    slam_use: okvis
+camera_parameters:
+  timestamp_tolerance: 0.005
+  sync_cameras: [0]
+  image_delay: 0.0
+  online_calibration: {do_extrinsics: false, do_extrinsics_final_ba: false, sigma_r: 0.01, sigma_alpha: 0.1, sigma_r_final_ba: 0.02, sigma_alpha_final_ba: 0.2}
+  fov_scale: 1.0
+imu_parameters:
+  use: true
+  a_max: 176.0
+  g_max: 7.8
+  sigma_g_c: 0.001
+  sigma_a_c: 0.01
+  adaptive_noise:
+    enabled: true
+    window_size: 8
+    warmup_frames: 10
+    min_tracking_quality: 0.35
+    min_visual_observations: 15
+    max_gyro_scale: 10.0
+    max_acc_scale: 10.0
+    ema_alpha_up: 0.35
+    ema_alpha_down: 0.05
+  sigma_bg: 0.01
+  sigma_ba: 0.01
+  sigma_gw_c: 0.0002
+  sigma_aw_c: 0.0006
+  g: 9.81007
+  g0: [0.0, 0.0, 0.0]
+  a0: [0.07, 0.03, -0.11]
+  s_a: [1.0, 1.0, 1.0]
+  T_BS: [0.9994652045891429, 0.03194161690749185, -0.00698788259543323, -0.045630250613467524,
+    -0.03200263570684775, 0.9994490166874298, -0.008798074077210848, -0.00784852988506693,
+    0.006703021917434096, 0.009017052443448963, 0.9999368527795895, -0.6084150115067585,
+    0.0, 0.0, 0.0, 1.0]
+
+frontend_parameters:
+  use_monocular_multiview: true
+  use_monocular_motion_filter: true
+  # Fixed TensorRT input [1,3,140,280]. For ONNX Runtime use the .onnx file instead.
+  # Remove moge_model to run the CPU motion filter alone.
+  moge_model: "model/moge-2-vits-normal-280x140.engine"
+  moge_tokens: 196
+  moge_stride: 2
+  # Use gated depth seeds only. Keep learned residuals disabled.
+  moge_depth_factors: false
+  moge_ordinal: false
+  use_temporal_tracking: true
+  detection_threshold: 50.0
+  absolute_threshold: 5.0
+  matching_threshold: 60.0
+  octaves: 0
+  max_num_keypoints: 512
+  keyframe_overlap: 0.6
+  use_cnn: false
+  parallelise_detection: true
+  num_matching_threads: 1
+  independent_tracking: false
+  tracking_max_landmarks: 2000
+  tracking_map_radius: 50.0
+  tracking_max_keyframe_interval: 0.25
+  tracking_keyframe_translation: 1.0
+  tracking_keyframe_rotation: 0.15
+  use_hfnet: false
+  # Dense SuperPoint detection, masked nine-layer LightGlue temporal matching.
+  superpoint_engine: "model/superpoint_960x800.engine"
+  lightglue_engine: "model/superpoint_lightglue_512.engine"
+  superpoint_keypoint_threshold: 0.0005
+  superpoint_nms_radius: 4
+  track_min_distance: 14.0
+  lightglue_threshold: 0.1
+  # Keep LightGlue assignments and refine only reliable image coordinates.
+  lightglue_lk_refinement: true
+  lightglue_lk_window: 15
+  lightglue_lk_max_correction: 2.0
+  track_max_fb_error: 0.5
+  # Keep the normal map reprojection gate during weakly excited motion.
+  track_use_prediction: false
+  # Pixel noise for reprojection only. Geometry retains the detector size.
+  superpoint_pixel_sigma: 1.5
+  lightglue_lk_pixel_sigma: 1.0
+  # L2 distance only for map recovery, independent of LightGlue confidence.
+  superpoint_map_threshold: 0.7
+
+estimator_parameters:
+  monocular_vi_refinement: true
+  memory_bounded: true
+  num_keyframes: 5
+  num_loop_closure_frames: 3
+  num_imu_frames: 3
+  do_loop_closures: false
+  do_final_ba: false
+  enforce_realtime: false
+  realtime_min_iterations: 2
+  realtime_max_iterations: 6
+  realtime_time_limit: 0.035
+  realtime_num_threads: 1
+  full_graph_iterations: 15
+  full_graph_num_threads: 3
+  p_dbow: 0.55
+  drift_percentage_heuristic: 10.0
+
+output_parameters:
+  display_topview: false
+  display_matches: false
+  display_overhead: false
+  display_temporal_matches: false
+  enable_submapping: false

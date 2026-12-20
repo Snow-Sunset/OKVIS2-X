@@ -149,7 +149,7 @@ bool ThreadedSlam::processTrackingFrame() {
     }
     pendingHfNetFeatures_.clear();
     pendingHfNetExtractionMs_ = 0.0;
-    if (parameters_.imu.use && parameters_.frontend.use_hfnet) {
+    if (parameters_.imu.use && parameters_.frontend.useDeepFeatures()) {
       bool awaitingImu;
       {
         std::lock_guard<std::mutex> lock(trackingImuMutex_);

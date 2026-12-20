@@ -357,7 +357,8 @@ class ViGraph
     Eigen::Matrix2d information = Eigen::Matrix2d::Identity();
     double size = 1.0;
     multiFrame.getKeypointSize(keypointId.cameraIndex, keypointId.keypointIndex, size);
-    information *= 64.0 / (size * size);
+    information *= multiFrame.featureTrack(keypointId.cameraIndex, keypointId.keypointIndex)
+                       .reprojectionInformation(size);
 
     // create error term
     Observation observation;
@@ -848,7 +849,7 @@ protected:
     std::vector<::ceres::ResidualBlockId> mapResIds;
     std::vector<SubmapAlignmentFactor> submapReferenceLinks;
     std::vector<SubmapAlignmentFactor> submapLinks;
-    size_t gpsMode; ///< Status of GPS (Re-)Initialization.
+    size_t gpsMode = gpsStatus::Off; ///< Status of GPS (Re-)Initialization.
 
     // attributes
     bool isKeyframe = false; ///< Is it a keyframe?

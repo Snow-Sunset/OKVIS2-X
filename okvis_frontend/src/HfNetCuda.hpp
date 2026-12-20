@@ -27,6 +27,7 @@ struct Maps {
   int descriptorWidth;
   int descriptorHeight;
   bool descriptorNchw;
+  bool superPoint;
 };
 
 class Postprocessor {

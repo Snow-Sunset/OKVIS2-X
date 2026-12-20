@@ -9,3 +9,7 @@
 /okvis-history/
 # TensorRT serialized engines are hardware-specific binaries
 *.engine
+# Downloaded MoGe-2 weights have a separate non-commercial license.
+/model/moge-2-vits-normal.onnx
+# Local VIO logs, trajectories and comparison runs.
+/results/

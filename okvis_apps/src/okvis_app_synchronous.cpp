@@ -80,6 +80,11 @@ int main(int argc, char **argv)
   okvis::ViParametersReader viParametersReader(configFilename);
   okvis::ViParameters parameters;
   viParametersReader.getParameters(parameters);
+  // Keep offline single-threaded monocular comparisons reproducible even
+  // when OpenCV is built with a separate TBB worker pool.
+  if (parameters.nCameraSystem.numCameras() == 1 && parameters.frontend.use_monocular_multiview
+      && !parameters.estimator.enforce_realtime && parameters.estimator.realtime_num_threads == 1)
+    cv::setNumThreads(1);
 
   // dataset reader
   // the folder path

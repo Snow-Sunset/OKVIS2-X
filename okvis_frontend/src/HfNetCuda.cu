@@ -176,9 +176,13 @@ __global__ void gatherDescriptors(Maps maps, const unsigned* selected, const int
     points[blockIdx.x] = {x, y, center};
 
     const float fx = fminf(float(maps.descriptorWidth - 1),
-        fmaxf(0.0f, (x + 0.5f) * (float(maps.descriptorWidth) / maps.scoreWidth) - 0.5f));
+        fmaxf(0.0f, maps.superPoint
+            ? (x - 3.5f) * (maps.descriptorWidth - 1) / (maps.scoreWidth - 4.5f)
+            : (x + 0.5f) * (float(maps.descriptorWidth) / maps.scoreWidth) - 0.5f));
     const float fy = fminf(float(maps.descriptorHeight - 1),
-        fmaxf(0.0f, (y + 0.5f) * (float(maps.descriptorHeight) / maps.scoreHeight) - 0.5f));
+        fmaxf(0.0f, maps.superPoint
+            ? (y - 3.5f) * (maps.descriptorHeight - 1) / (maps.scoreHeight - 4.5f)
+            : (y + 0.5f) * (float(maps.descriptorHeight) / maps.scoreHeight) - 0.5f));
     const int x0 = int(fx), y0 = int(fy);
     const int x1 = min(x0 + 1, maps.descriptorWidth - 1);
     const int y1 = min(y0 + 1, maps.descriptorHeight - 1);

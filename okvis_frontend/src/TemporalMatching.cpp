@@ -4,6 +4,7 @@
 #include <opengv/sac/Ransac.hpp>
 #include <opengv/sac_problems/relative_pose/CentralRelativePoseSacProblem.hpp>
 #include <opengv/sac_problems/relative_pose/RotationOnlySacProblem.hpp>
+#include <algorithm>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,6 +33,17 @@ std::vector<TemporalPair> temporalTrackPairs(const MultiFrame& previous,
     pairs.push_back({old->second, k});
   }
   return pairs;
+}
+
+double temporalPredictionGate(std::vector<double> errors, double fallback) {
+  if (errors.size() < 20) return fallback;
+  auto median = errors.begin() + errors.size() / 2;
+  std::nth_element(errors.begin(), median, errors.end());
+  // A common large innovation can signal pose error. Let pose recovery
+  // handle that case instead of discarding the observations it needs.
+  const double typicalError = *median;
+  if (typicalError > 4.) return fallback;
+  return std::min(fallback, std::max(6., 4. * typicalError));
 }
 
 std::vector<bool> temporalRansac(const MultiFrame& previous, const MultiFrame& current,

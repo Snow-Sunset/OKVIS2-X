@@ -109,6 +109,10 @@ void ThreadedSlam::init()
 
   // setup estimator
   estimator_.addImu(parameters_.imu);
+  estimator_.configureMonocularVi(
+      numCameras == 1 && parameters_.frontend.use_monocular_multiview &&
+          !parameters_.estimator.enforce_realtime,
+      parameters_.estimator.monocular_vi_refinement);
   for (size_t im = 0; im < numCameras; ++im) {
     // parameters_.camera_extrinsics is never set (default 0's)...
     // do they ever change?

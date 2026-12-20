@@ -279,6 +279,12 @@ MultiFramePtr Frontend::snapshotPlaceRecognitionFrame(const MultiFrame& source, 
       std::memcpy(descriptors.ptr(int(k)), source.keypointDescriptor(im, k), rowBytes);
     }
     snapshot->resetKeypoints(im, keypoints);
+    // The pose verifier uses the same measurement noise as the live graph.
+    for (size_t k = 0; k < keypoints.size(); ++k) {
+      FeatureTrack observation;
+      observation.pixelSigma = source.featureTrack(im, k).pixelSigma;
+      snapshot->setFeatureTrack(im, k, observation);
+    }
     snapshot->resetDescriptors(im, descriptors);
     if (!source.globalDescriptor(im).empty()) {
       snapshot->setGlobalDescriptor(source.globalDescriptor(im), im);

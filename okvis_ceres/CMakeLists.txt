@@ -53,6 +53,9 @@ add_library(${LIB_NAME}
   src/HomogeneousPointParameterBlock.cpp
   src/ImuError.cpp
   src/ImuPreintegrator.cpp
+  src/MonocularDepthFactors.cpp
+  src/MonocularViMeasurement.cpp
+  src/MonocularViRefinement.cpp
   src/init/DrtInitializer.cpp
   src/init/ShortWindowViRefiner.cpp
   src/PoseError.cpp
@@ -119,6 +122,12 @@ install(TARGETS ${LIB_NAME} EXPORT okvisTargets
 install(DIRECTORY include/okvis DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
 
 if(BUILD_TESTS OR BUILD_POINT_TO_PLANE_TESTS)
+  add_executable(okvis_monocular_vi_test test/TestMonocularViRefinement.cpp)
+  target_link_libraries(okvis_monocular_vi_test PRIVATE okvis::Ceres)
+  add_test(NAME okvis_monocular_vi COMMAND okvis_monocular_vi_test)
+  add_executable(okvis_monocular_depth_test test/TestMonocularDepthFactors.cpp)
+  target_link_libraries(okvis_monocular_depth_test PRIVATE okvis::Ceres)
+  add_test(NAME okvis_monocular_depth COMMAND okvis_monocular_depth_test)
   add_executable(okvis_frame_archive_test test/TestFrameArchive.cpp)
   target_link_libraries(okvis_frame_archive_test PRIVATE okvis::Ceres)
   add_test(NAME okvis_frame_archive COMMAND okvis_frame_archive_test)

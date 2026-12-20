@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -579,6 +580,10 @@ bool ViInitializer::tryDynamicWindowInit(const ImuMeasurementDeque& imuMeasureme
 
   // Short-window tightly-coupled VI refinement + ZUPT + Schur observability gating.
   init::ShortWindowRefineConfig refCfg;
+  if (!params_.estimator.enforce_realtime && params_.frontend.use_monocular_multiview &&
+      params_.nCameraSystem.numCameras() == 1) {
+    refCfg.maxSolverTimeSec = std::numeric_limits<double>::max();
+  }
   refCfg.bearingSigmaRad = bearingSigmaRad_;
   refCfg.inlierReprojThresholdRad = 3.5 * bearingSigmaRad_;
   refCfg.maxMedianReprojRad = 2.0 * bearingSigmaRad_;

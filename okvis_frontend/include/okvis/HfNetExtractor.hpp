@@ -24,6 +24,7 @@ struct HfNetConfig {
   float keypointThreshold = 0.005f;
   int nmsRadius = 4;
   std::optional<bool> cudaPostprocessing;
+  bool superPoint = false; ///< Use SuperPoint's align_corners sampling convention.
 };
 
 /**
