@@ -1,5 +1,20 @@
+From 5fc5475c62192b8d012ec3ee8d959c14ce78d3ec Mon Sep 17 00:00:00 2001
+From: gongcan <118031096+Snow-Sunset@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:31:50 +0900
+Subject: [PATCH] =?UTF-8?q?=E4=BC=98=E5=8C=96=20Ceres=20=E9=A2=84=E5=A4=84?=
+ =?UTF-8?q?=E7=90=86=EF=BC=8C=E6=94=AF=E6=8C=81=E8=B7=B3=E8=BF=87=E5=85=A8?=
+ =?UTF-8?q?=E5=9B=BA=E5=AE=9A=E5=8F=82=E6=95=B0=E6=AE=8B=E5=B7=AE=E7=9A=84?=
+ =?UTF-8?q?=E6=B1=82=E5=80=BC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+为求解器增加 evaluate_fixed_residuals 选项，默认保留原有行为。关闭时，线搜索和信赖域预处理跳过全固定残差的求值与固定代价累计，仍从活动问题中移除这些残差。
+
+Change-Id: I74379d095d605dc5610f2a21fd0a3b4e99b04cf9
+
 diff --git a/include/ceres/solver.h b/include/ceres/solver.h
-index 68438a10..3f39bcf9 100644
+index 68438a10b334e20c34408651d3fb915df61a7705..3f39bcf9ccdaf14f2d443cd7e1ed26761c0cfdd8 100644
 --- a/include/ceres/solver.h
 +++ b/include/ceres/solver.h
 @@ -796,6 +796,11 @@ class CERES_EXPORT Solver {
@@ -15,7 +30,7 @@ index 68438a10..3f39bcf9 100644
      // Minimizer. An iteration may terminate midway, either due to
      // numerical failures or because one of the convergence tests has
 diff --git a/internal/ceres/line_search_preprocessor.cc b/internal/ceres/line_search_preprocessor.cc
-index 3109c48b..bee364c1 100644
+index 3109c48b6e06a708e8197d50400cde2928110938..bee364c1f042e32e93d9e91e181860a38890c9e6 100644
 --- a/internal/ceres/line_search_preprocessor.cc
 +++ b/internal/ceres/line_search_preprocessor.cc
 @@ -83,7 +83,10 @@ bool LineSearchPreprocessor::Preprocess(const Solver::Options& options,
@@ -31,7 +46,7 @@ index 3109c48b..bee364c1 100644
    if (pp->reduced_program.get() == nullptr) {
      return false;
 diff --git a/internal/ceres/program.cc b/internal/ceres/program.cc
-index a5a243df..fef34149 100644
+index a5a243df5b148c9ce40f9ea4af023fb93b617ed5..fef341493f7549b3d99e981ac480126b11f2237d 100644
 --- a/internal/ceres/program.cc
 +++ b/internal/ceres/program.cc
 @@ -287,14 +287,15 @@ bool Program::IsFeasible(std::string* message) const {
@@ -84,7 +99,7 @@ index a5a243df..fef34149 100644
      // This is an exceedingly rare case, where the user has residual
      // blocks which are effectively constant but they are also
 diff --git a/internal/ceres/program.h b/internal/ceres/program.h
-index e2b9bd74..7e8fbb31 100644
+index e2b9bd743e55cf8dd738035dc928a718fdc70d09..7e8fbb31599c84531890143354c6354b784865c0 100644
 --- a/internal/ceres/program.h
 +++ b/internal/ceres/program.h
 @@ -143,8 +143,8 @@ class CERES_NO_EXPORT Program {
@@ -128,7 +143,7 @@ index e2b9bd74..7e8fbb31 100644
    // The Program does not own the ParameterBlock or ResidualBlock objects.
    std::vector<ParameterBlock*> parameter_blocks_;
 diff --git a/internal/ceres/trust_region_preprocessor.cc b/internal/ceres/trust_region_preprocessor.cc
-index e07e369a..cf13b176 100644
+index e07e369a97df51d1b688e628cf0250273a70058a..cf13b176f1f1c984973da05f3e479bfba952180f 100644
 --- a/internal/ceres/trust_region_preprocessor.cc
 +++ b/internal/ceres/trust_region_preprocessor.cc
 @@ -385,7 +385,10 @@ bool TrustRegionPreprocessor::Preprocess(const Solver::Options& options,
