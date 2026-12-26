@@ -1,0 +1,372 @@
+%YAML:1.0
+
+# ================================================================
+# OKVIS2-X Monocular Camera + IMU VIO configuration
+#
+# Camera calibration:
+#   resolution: 1920 x 1080
+#   model: pinhole + radial-tangential
+#
+# Kalibr:
+#   T_cam_imu = IMU -> Camera
+#
+# OKVIS:
+#   T_SC = Camera -> IMU
+#
+# Therefore:
+#   T_SC = inverse(T_cam_imu)
+#
+# Kalibr:
+#   t_imu = t_cam + timeshift_cam_imu
+#
+# OKVIS:
+#   t_corrected = t_cam - image_delay
+#
+# Therefore:
+#   image_delay = -timeshift_cam_imu
+#               = 0.001584847601772447 [s]
+# ================================================================
+
+
+# ================================================================
+# Camera calibration
+# ================================================================
+
+cameras:
+    - {T_SC:
+       [ 0.001303758271248143, -0.08323171916638965,  0.9965293679259931,   1.199490217919884,
+        -0.9996871518712642,   -0.02499979551584455, -0.0007801331217134822, -0.2962827978878466,
+         0.02497796224458241,  -0.9962165884729962,  -0.08323827396898009,  0.8565884549807610,
+         0.0,                    0.0,                    0.0,                    1.0 ],
+
+       image_dimension: [1920, 1080],
+
+       distortion_coefficients:
+       [-0.5638838411132462,
+         0.28184052796665227,
+         0.0014339848101640779,
+        -0.0005738765073931436],
+
+       distortion_type: radialtangential,
+
+       focal_length:
+       [1943.3187757005335,
+        1946.1298786579262],
+
+       principal_point:
+       [953.8748049938483,
+        586.8308279270753],
+
+       cam_model: pinhole,
+
+       # OKVIS ROS2 subscriber converts the input image to grayscale.
+       camera_type: gray,
+
+       # Dense mapping disabled for Mono + IMU VIO.
+       mapping: false,
+       mapping_rectification: false,
+
+       # Use this camera in the sparse OKVIS estimator.
+       slam_use: okvis}
+
+
+# ================================================================
+# LiDAR calibration (16-line, used by decoupled depth pipeline)
+# ================================================================
+
+lidar:
+    T_SL:
+       [ 0.9999879203536568,  0.0048431290982370, -0.0003549219208611,  0.8940145306722827,
+        -0.0048440379003288,  0.9999881248950014, -0.0011178778188308, -0.2990291189196461,
+         0.0003497092944978,  0.0011196354399909,  0.9999988948241964,  1.0124380221068727,
+         0.0,                 0.0,                 0.0,                 1.0 ]
+    elevation_resolution_angle: 2.0
+    azimuth_resolution_angle: 0.2
+
+
+# ================================================================
+# Camera timing / synchronisation
+# ================================================================
+
+camera_parameters:
+
+    # This parameter is mainly relevant for synchronising
+    # multiple cameras. With monocular input 5 ms is fine.
+    timestamp_tolerance: 0.005
+
+    # Only camera 0 exists.
+    sync_cameras: [0]
+
+    # Kalibr:
+    # timeshift_cam_imu = -0.001584847601772447
+    #
+    # Kalibr:
+    #   t_imu = t_cam + timeshift_cam_imu
+    #
+    # OKVIS:
+    #   t_corrected = t_cam - image_delay
+    #
+    # therefore:
+    # image_delay = +0.001584847601772447
+    image_delay: 0.001584847601772447
+
+    online_calibration:
+
+        # Use Kalibr extrinsics as fixed calibration initially.
+        do_extrinsics: false
+
+        do_extrinsics_final_ba: false
+
+        # Extrinsic prior standard deviation [m].
+        sigma_r: 0.01
+
+        # Extrinsic orientation prior standard deviation [rad].
+        sigma_alpha: 0.1
+
+        sigma_r_final_ba: 0.03
+        sigma_alpha_final_ba: 0.3
+
+    # No stereo / depth-network rectification.
+    fov_scale: 1.0
+
+
+# ================================================================
+# IMU parameters
+#
+# NOTE:
+# The values below are retained from your original VBR-derived
+# configuration.
+#
+# If you have Allan variance / Kalibr imu.yaml results,
+# sigma_g_c, sigma_a_c, sigma_gw_c and sigma_aw_c should
+# preferably be replaced with the measured values.
+# ================================================================
+
+imu_parameters:
+
+    use: true
+
+    # Accelerometer saturation [m/s^2]
+    a_max: 176.0
+
+    # Gyroscope saturation [rad/s]
+    g_max: 7.8
+
+    # Gyroscope white noise density
+    # [rad/s/sqrt(Hz)]
+    sigma_g_c: 2.0e-3
+
+    # Accelerometer white noise density
+    # [m/s^2/sqrt(Hz)]
+    sigma_a_c: 20.0e-3
+
+    # Online Block-NIS adaptive IMU white-noise estimator (absorbs rough-road vibrations)
+    adaptive_noise:
+        enabled: true
+        window_size: 8
+        warmup_frames: 10
+        min_tracking_quality: 0.35
+        min_visual_observations: 15
+        max_gyro_scale: 8.0
+        max_acc_scale: 8.0
+        ema_alpha_up: 0.35
+        ema_alpha_down: 0.05
+
+    # Initial gyro bias prior standard deviation
+    # [rad/s]
+    sigma_bg: 0.01
+
+    # Initial accelerometer bias prior standard deviation
+    # [m/s^2]
+    sigma_ba: 0.01
+
+    # Gyroscope bias random walk
+    sigma_gw_c: 20.0e-5
+
+    # Accelerometer bias random walk
+    sigma_aw_c: 20.0e-4
+
+    # Gravity magnitude
+    g: 9.81007
+
+    # Initial gyroscope bias.
+    #
+    # If you have a reliable static estimate,
+    # replace this with the measured bias.
+    g0: [0.0, 0.0, 0.0]
+
+    # Initial accelerometer bias.
+    #
+    # Retained from your original configuration.
+    # If this is not measured for this IMU,
+    # [0,0,0] is safer as a generic initial value.
+    a0: [0.0, 0.0, 0.0]
+
+    # Accelerometer scale factors.
+    s_a: [1.0, 1.0, 1.0]
+
+    # Body frame = IMU frame.
+    T_BS:
+       [1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0]
+
+
+# ================================================================
+# Visual frontend
+# ================================================================
+
+frontend_parameters:
+
+    # Feature detection threshold.
+    detection_threshold: 38.0
+
+    # Absolute Harris threshold / noise floor.
+    absolute_threshold: 150.0
+
+    # BRISK descriptor matching threshold.
+    matching_threshold: 60.0
+
+    # 0 = single-scale detection at original image resolution.
+    octaves: 0
+
+    # For 1920x1080 monocular imagery, 1000 is a reasonable
+    # starting point.
+    max_num_keypoints: 1000
+
+    # Minimum image overlap before creating a keyframe (wider baseline for mono).
+    keyframe_overlap: 0.5
+    track_min_length: 4
+
+    # CNN dynamic / sky filtering disabled because USE_NN=OFF.
+    use_cnn: false
+
+    parallelise_detection: true
+
+    num_matching_threads: 4
+    # TensorRT 10.3, build with USE_HFNET=ON. Paths relative to this YAML.
+    use_temporal_tracking: true
+    use_hfnet: false
+    use_superpoint: true
+    superpoint_engine: "../../model/superpoint/superpoint_fp16.engine"
+    superpoint_threshold: 0.005
+    lightglue_engine: "../../model/lightglue/lightglue_fp16.engine"
+    lightglue_threshold: 0.2
+    hfnet_matching_threshold: 0.7 # L2 gate for float descriptors in map matching
+    # MoGe is now owned by the independent DepthCorrectionThread in depth_parameters below.
+    use_moge: false
+    moge_engine: "../../model/moge/moge_fp16.engine"
+
+# ================================================================
+# Decoupled LiDAR Local Map & Resident MoGe + CUDA Poisson Depth
+# ================================================================
+
+depth_parameters:
+    enabled: true
+    use_moge: true
+    use_moge_correction: true
+    moge_engine: "../../model/moge/moge_fp16.engine"
+
+    # Independent depth correction thread (keyframe-driven, 0 ms backend wait)
+    image_queue_size: 2
+    depth_cache_size: 8
+
+    # Sliding-window LiDAR local map (spatial+time hybrid, 0.05m fine voxel)
+    use_lidar_local_map: true
+    lidar_accumulation_time: 1.5
+    lidar_max_scans: 30
+    lidar_voxel_size: 0.05
+    lidar_map_radius: 50.0
+    min_depth: 0.5
+    max_depth: 50.0
+
+    # Normal-frame & keyframe LiDAR projection depth association (LVI-SAM style)
+    use_lidar_feature_depth: true
+    lidar_knn: 6
+    lidar_search_angle: 1.5
+    lidar_plane_threshold: 0.05
+    lidar_max_depth_spread: 1.0
+
+    # Keyframe corrected depth initialization (strictly gated)
+    use_corrected_depth_initialization: true
+    max_depth_reprojection_error: 1.5
+    max_depth_landmarks_per_frame: 25
+
+    # CUDA 2-level Poisson solver (ported from visualmain_ws)
+    solver_downsample: 4
+    poisson_l2_iters: 25
+    poisson_max_iters: 35
+    poisson_lambda: 4.0
+    poisson_sor_omega: 1.65
+    max_log_err: 0.65
+    edge_grad_thresh: 0.08
+    bilateral_sigma_log: 0.08
+    bilateral_sigma_rgb: 0.12
+    cauchy_scale: 0.15
+
+    # Debug ROS2 topics
+    publish_raw_depth: false
+    publish_corrected_depth: true
+    publish_lidar_projection: true
+    publish_depth_features: false
+
+
+# ================================================================
+# Estimator
+# ================================================================
+
+estimator_parameters:
+
+    # Number of active keyframes in optimisation (wider window for mono stability).
+    num_keyframes: 10
+
+    # Loop closure frames maintained in graph.
+    num_loop_closure_frames: 3
+
+    # Number of recent frames connected by nonlinear IMU terms.
+    num_imu_frames: 3
+
+    # false = pure VIO
+    # true  = VI-SLAM with loop closure
+    #
+    # Start with false while verifying the sensor calibration.
+    do_loop_closures: false
+
+    # Not particularly useful when running the ROS2 node online.
+    do_final_ba: false
+
+    # Offline rosbag processing does not need realtime enforcement.
+    enforce_realtime: false
+
+    realtime_min_iterations: 3
+    realtime_max_iterations: 10
+    realtime_time_limit: 0.035
+    realtime_num_threads: 3
+
+    full_graph_iterations: 15
+    full_graph_num_threads: 3
+
+    # DBoW matching parameters.
+    # Currently unused when loop closure is disabled.
+    p_dbow: 0.55
+
+    drift_percentage_heuristic: 5.5
+
+
+# ================================================================
+# Output
+# ================================================================
+
+output_parameters:
+
+    # Publish match/track debug images for RViz2 visualization.
+    display_topview: false
+    display_matches: true
+    display_overhead: false
+
+    # IMPORTANT:
+    # false => pure Visual-Inertial mode.
+    #
+    # No depth/LiDAR submapping is used.
+    enable_submapping: false

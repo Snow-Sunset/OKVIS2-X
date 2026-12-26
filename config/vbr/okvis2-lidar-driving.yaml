@@ -89,17 +89,17 @@ frontend_parameters:
   tracking_max_keyframe_interval: 0.25 # sensor seconds; request backend candidate
   tracking_keyframe_translation: 1.0 # m; request backend candidate
   tracking_keyframe_rotation: 0.15 # rad; request backend candidate
-  # HFNet TensorRT deep keypoints (256-D float32) + NetVLAD (4096-D) loop closure
-  # Build with -DUSE_HFNET=ON and generate engines via tools/convert_hfnet_trt.sh before setting true.
-  use_hfnet: true
-  hfnet_local_engine: "/home/gc/slam_project/visual_slam/okvis2x_ros2_ws/src/OKVIS2-X/model/hfnet_full_local_640x480_fp16.engine"
-  hfnet_global_engine: "/home/gc/slam_project/visual_slam/okvis2x_ros2_ws/src/OKVIS2-X/model/hfnet_global_640x480_fp16.engine"
-  hfnet_input_width: 640
-  hfnet_input_height: 480
-  hfnet_keypoint_threshold: 0.005
-  hfnet_nms_radius: 4
-  hfnet_matching_threshold: 0.7
-  hfnet_loop_threshold: 0.75
+  # TensorRT 10.3, build with USE_HFNET=ON. Paths relative to this YAML.
+  use_temporal_tracking: true
+  use_hfnet: false
+  use_superpoint: true
+  superpoint_engine: "../../model/superpoint/superpoint_fp16.engine"
+  superpoint_threshold: 0.005
+  lightglue_engine: "../../model/lightglue/lightglue_fp16.engine"
+  lightglue_threshold: 0.2
+  hfnet_matching_threshold: 0.7 # L2 gate for float descriptors in map matching
+  use_moge: true
+  moge_engine: "../../model/moge/moge_fp16.engine"
 estimator_parameters:
   # Cold images are released; loop-closure features stay in RAM. No history disk archive.
   memory_bounded: true

@@ -173,10 +173,10 @@ Visualization Manager:
       Name: Current LiDAR Scan (White)
       Reliability: Auto
       Size (Pixels): 2
-      Topic: /ouster/points
+      Topic: /pointcloud
       Value: true
     - Class: rviz_default_plugins/Image
-      Enabled: false
+      Enabled: true
       Max Value: 1
       Median window: 5
       Min Value: 0
@@ -188,7 +188,7 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /okvis/cam0_matches
-      Value: false
+      Value: true
     - Class: rviz_default_plugins/Image
       Enabled: false
       Max Value: 1
@@ -224,7 +224,7 @@ Visualization Manager:
         Value: /okvis/okvis_path
       Value: true
     - Class: rviz_default_plugins/Marker
-      Enabled: true
+      Enabled: false
       Name: Robot
       Namespaces:
         "": true
@@ -235,7 +235,7 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /okvis/okvis_mesh
-      Value: true
+      Value: false
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
       Name: Submap Mesh
@@ -250,31 +250,31 @@ Visualization Manager:
       Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true
-      Max Value: 1
+      Max Value: 50
       Median window: 5
       Min Value: 0
-      Name: Depth0
+      Name: Corrected Depth
       Normalize Range: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /okvis/network_depth
+        Value: /okvis/depth/corrected
       Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true
       Max Value: 1
       Median window: 5
       Min Value: 0
-      Name: Sigma0
+      Name: LiDAR Projection
       Normalize Range: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /okvis/network_sigma
+        Value: /okvis/depth/lidar_projection
       Value: true
     - Alpha: 1
       Autocompute Intensity Bounds: true

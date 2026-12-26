@@ -1,0 +1,282 @@
+%YAML:1.0
+
+# ================================================================
+# OKVIS2-X
+# Mono Camera + IMU + 16-line LiDAR
+#
+# Camera:
+#   1920 x 1080
+#   pinhole + radial-tangential
+#
+# Kalibr:
+#   T_cam_imu = IMU -> Camera
+#
+# OKVIS:
+#   T_SC = Camera -> IMU
+#   T_SC = inverse(T_cam_imu)
+#
+# LiDAR calibration:
+#   p_cam = Rcl * p_lidar + Pcl
+#   Therefore T_CL = LiDAR -> Camera
+#
+#   T_SL = inverse(T_CI) * T_CL
+#   i.e. LiDAR -> IMU
+#
+# Camera/IMU time:
+#   Kalibr timeshift_cam_imu = -0.001584847601772447
+#   OKVIS image_delay = +0.001584847601772447
+# ================================================================
+
+
+# ================================================================
+# CAMERA
+# ================================================================
+
+cameras:
+
+  - T_SC:
+      [ 0.001303758271248143, -0.08323171916638965,  0.9965293679259931,   1.199490217919884,
+       -0.9996871518712642,   -0.02499979551584455, -0.00078013312171348, -0.2962827978878466,
+        0.02497796224458241,  -0.9962165884729962,  -0.08323827396898009,  0.8565884549807610,
+        0.0,                    0.0,                    0.0,                    1.0 ]
+
+    image_dimension: [1920, 1080]
+
+    distortion_coefficients:
+      [-0.5638838411132462,
+        0.28184052796665227,
+        0.0014339848101640779,
+       -0.0005738765073931436]
+
+    distortion_type: radialtangential
+
+    focal_length:
+      [1943.3187757005335,
+       1946.1298786579262]
+
+    principal_point:
+      [953.8748049938483,
+       586.8308279270753]
+
+    cam_model: pinhole
+
+    # input will be converted to grayscale
+    camera_type: gray
+
+    # LiDAR provides dense mapping; camera itself is only used by sparse OKVIS
+    mapping: false
+    mapping_rectification: false
+
+    slam_use: okvis
+
+
+# ================================================================
+# LiDAR
+# ================================================================
+
+lidar:
+
+  # --------------------------------------------------------------
+  # LiDAR -> IMU
+  #
+  # Derived from:
+  #
+  # T_CL:
+  # Rcl =
+  # [ 0.006155, -0.999641,  0.026095
+  #  -0.083458, -0.026518, -0.996158
+  #   0.996492,  0.003953, -0.083591 ]
+  #
+  # Pcl =
+  # [0.006240, -0.129766, -0.317386]
+  #
+  # and Kalibr T_CI.
+  #
+  # T_SL = inv(T_CI) * T_CL
+  # --------------------------------------------------------------
+
+  T_SL:
+    [ 0.9999879203536568,  0.0048431290982370, -0.0003549219208611,  0.8940145306722827,
+     -0.0048440379003288,  0.9999881248950014, -0.0011178778188308, -0.2990291189196461,
+      0.0003497092944978,  0.0011196354399909,  0.9999988948241964,  1.0124380221068727,
+      0.0,                 0.0,                 0.0,                 1.0 ]
+
+  # --------------------------------------------------------------
+  # 16-line rotating LiDAR
+  #
+  # For a typical 16-beam sensor with ~30 deg vertical FOV:
+  # vertical spacing is about 2 degrees.
+  #
+  # Horizontal value depends on model / RPM.
+  # 0.2 deg is a good first-run value.
+  #
+  # These are ray-integration resolutions, not extrinsic calibration.
+  # --------------------------------------------------------------
+
+  elevation_resolution_angle: 2.0
+  azimuth_resolution_angle: 0.2
+
+
+# ================================================================
+# CAMERA TIMING
+# ================================================================
+
+camera_parameters:
+
+  timestamp_tolerance: 0.005
+
+  # Monocular
+  sync_cameras: [0]
+
+  # Kalibr:
+  # timeshift_cam_imu = -0.001584847601772447
+  #
+  # OKVIS correction:
+  # image_delay = +0.001584847601772447
+  image_delay: 0.001584847601772447
+
+  online_calibration:
+
+    # First run: keep calibrated camera-IMU extrinsics fixed.
+    do_extrinsics: false
+    do_extrinsics_final_ba: false
+
+    sigma_r: 0.01
+    sigma_alpha: 0.1
+
+    sigma_r_final_ba: 0.03
+    sigma_alpha_final_ba: 0.3
+
+  fov_scale: 1.0
+
+
+# ================================================================
+# IMU
+# ================================================================
+
+imu_parameters:
+
+  use: true
+
+  # Measurement saturation limits
+  a_max: 176.0
+  g_max: 7.8
+
+  # Gyroscope white-noise density
+  sigma_g_c: 80.0e-4
+
+  # Accelerometer white-noise density
+  sigma_a_c: 20.0e-3
+
+  # Initial bias prior uncertainty
+  sigma_bg: 0.01
+  sigma_ba: 0.01
+
+  # Bias random walk
+  sigma_gw_c: 20.0e-5
+  sigma_aw_c: 20.0e-4
+
+  # Gravity
+  g: 9.81007
+
+  # Initial gyro bias
+  g0: [0.0, 0.0, 0.0]
+
+  # Initial accelerometer bias
+  a0: [0.00, 0.00, -0.00]
+
+  # Accelerometer scale
+  s_a: [1.0, 1.0, 1.0]
+
+  # Body frame coincides with IMU frame.
+  T_BS:
+    [1.0, 0.0, 0.0, 0.0,
+     0.0, 1.0, 0.0, 0.0,
+     0.0, 0.0, 1.0, 0.0,
+     0.0, 0.0, 0.0, 1.0]
+
+
+# ================================================================
+# VISUAL FRONTEND
+# ================================================================
+
+frontend_parameters:
+
+  detection_threshold: 38.0
+
+  absolute_threshold: 150.0
+
+  matching_threshold: 60.0
+
+  octaves: 0
+
+  # 2026-09-24：每帧最多保留 1500 个图像特征用于跟踪。
+  max_num_keypoints: 1500
+
+  keyframe_overlap: 0.6
+
+  # USE_NN=OFF
+  use_cnn: false
+
+  parallelise_detection: true
+
+  num_matching_threads: 4
+
+  # 2026-09-24：启用持续 LK 跟踪，金字塔最高层级为 3。
+  enable_lk_map_tracking: true
+  lk_pyramid_levels: 3
+
+# ================================================================
+# VIO / SLAM ESTIMATOR
+# ================================================================
+
+estimator_parameters:
+
+  num_keyframes: 5
+
+  num_loop_closure_frames: 3
+
+  num_imu_frames: 3
+
+  # First validate VIO + LiDAR without visual loop closure.
+  # 2026-09-24：启用回环检测和最终全局 BA。
+  do_loop_closures: true
+
+  # ROS2 online playback does not need final BA.
+  do_final_ba: true
+
+  # Bag playback; allow solver to finish optimization.
+  enforce_realtime: false
+
+  realtime_min_iterations: 3
+
+  realtime_max_iterations: 10
+
+  realtime_time_limit: 0.035
+
+  realtime_num_threads: 3
+
+  full_graph_iterations: 15
+
+  full_graph_num_threads: 3
+
+  p_dbow: 0.55
+
+  drift_percentage_heuristic: 10.0
+
+
+# ================================================================
+# OUTPUT / DENSE SUBMAPPING
+# ================================================================
+
+output_parameters:
+
+  display_topview: true
+
+  display_matches: true
+
+  display_overhead: true
+
+  # IMPORTANT:
+  # Must be true for LiDAR volumetric mapping.
+  enable_submapping: true

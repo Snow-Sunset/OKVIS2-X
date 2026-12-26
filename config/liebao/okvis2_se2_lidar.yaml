@@ -1,0 +1,85 @@
+%YAML:1.2
+
+general:
+
+  results_directory: "/home/argue/Workspace/okvis_ws/results"
+
+  write_mesh_output: true
+
+  # 所有 LiDAR 点都用于积分
+  sensor_measurement_downsampling: 1
+
+  depth_image_resolution_downsampling: 2
+
+
+  # ------------------------------
+  # Submapping
+  # ------------------------------
+
+  # 适当增加每个 submap 的积累量
+  submap_kf_threshold: 8
+
+  submap_overlap_ratio: 0.5
+
+  submap_min_frames: 80
+
+
+  # ------------------------------
+  # LiDAR range
+  # ------------------------------
+
+  near_plane: 0.5
+
+  # 原来 30m -> 50m
+  far_plane: 50.0
+
+
+  # ------------------------------
+  # LiDAR alignment
+  # ------------------------------
+
+  use_map_to_map_factors: true
+
+  use_map_to_live_factors: true
+
+  n_factors_per_state: 100
+
+  voxel_grid_resolution: 0.10
+
+  sensor_error: 0.15
+
+
+map:
+
+  # 51.2 / 0.2 = 256
+  dim: [51.2, 51.2, 51.2]
+
+  # 16-line LiDAR 推荐先用粗一点
+  res: 0.2
+
+
+data:
+
+  surface_boundary: 0
+
+  min_occupancy: -100
+  max_occupancy: 100
+
+  log_odd_min: -5.015
+  log_odd_max: 5.015
+
+  fs_integr_scale: 1
+
+  const_surface_thickness: false
+
+  uncertainty_model: linear
+
+  tau_min_factor: 3
+  tau_max_factor: 12
+
+  k_tau: 0.03
+
+  sigma_min_factor: 1
+  sigma_max_factor: 3
+
+  k_sigma: 0.05
