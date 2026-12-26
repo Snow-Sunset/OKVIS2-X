@@ -58,6 +58,9 @@ __global__ void detectPeaks(Maps maps, float threshold, int radius, int border,
   const int x = blockIdx.x * blockDim.x + threadIdx.x + border;
   const int y = blockIdx.y * blockDim.y + threadIdx.y + border;
   if (x >= maps.scoreWidth - border || y >= maps.scoreHeight - border) return;
+  if (x < maps.padX + border || y < maps.padY + border ||
+      x >= maps.scoreWidth - maps.padX - border ||
+      y >= maps.scoreHeight - maps.padY - border) return;
   const float score = maps.scores[y * maps.scoreWidth + x];
   if (!(score >= threshold)) return;
   for (int dy = -radius; dy <= radius; ++dy) {
@@ -169,16 +172,21 @@ __global__ void gatherDescriptors(Maps maps, const unsigned* selected, const int
   if (d == 0) {
     const int index = selected[blockIdx.x];
     const float center = maps.scores[index];
-    const float x = float(index % maps.scoreWidth)
-        + refine(center, maps.scores[index - 1], maps.scores[index + 1]);
-    const float y = float(index / maps.scoreWidth) + refine(center,
-        maps.scores[index - maps.scoreWidth], maps.scores[index + maps.scoreWidth]);
+    const float x = float(index % maps.scoreWidth) + (maps.superpoint ? 0.f :
+        refine(center, maps.scores[index - 1], maps.scores[index + 1]));
+    const float y = float(index / maps.scoreWidth) + (maps.superpoint ? 0.f :
+        refine(center, maps.scores[index - maps.scoreWidth], maps.scores[index + maps.scoreWidth]));
     points[blockIdx.x] = {x, y, center};
 
-    const float fx = fminf(float(maps.descriptorWidth - 1),
-        fmaxf(0.0f, (x + 0.5f) * (float(maps.descriptorWidth) / maps.scoreWidth) - 0.5f));
-    const float fy = fminf(float(maps.descriptorHeight - 1),
-        fmaxf(0.0f, (y + 0.5f) * (float(maps.descriptorHeight) / maps.scoreHeight) - 0.5f));
+    // SuperPoint stride-8 grid_sample uses align_corners=true.
+    const float fx = maps.superpoint ?
+        (x - 3.5f) * (maps.descriptorWidth - 1) / (maps.scoreWidth - 4.5f) :
+        fminf(float(maps.descriptorWidth - 1),
+              fmaxf(0.f, (x + 0.5f) * (float(maps.descriptorWidth) / maps.scoreWidth) - 0.5f));
+    const float fy = maps.superpoint ?
+        (y - 3.5f) * (maps.descriptorHeight - 1) / (maps.scoreHeight - 4.5f) :
+        fminf(float(maps.descriptorHeight - 1),
+              fmaxf(0.f, (y + 0.5f) * (float(maps.descriptorHeight) / maps.scoreHeight) - 0.5f));
     const int x0 = int(fx), y0 = int(fy);
     const int x1 = min(x0 + 1, maps.descriptorWidth - 1);
     const int y1 = min(y0 + 1, maps.descriptorHeight - 1);
