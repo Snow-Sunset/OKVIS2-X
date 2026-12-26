@@ -64,6 +64,7 @@
         <remap from="/okvis/cam1/image_raw" to="$(var cam1_topic)"/>
         <remap from="/okvis/cam0/image_raw/compressed" to="$(var cam0_topic)/compressed"/>
         <remap from="/okvis/cam1/image_raw/compressed" to="$(var cam1_topic)/compressed"/>
+        <remap from="/okvis/lidar" to="$(var lidar_topic)"/>
         <remap from="/okvis/imu0" to="$(var imu_topic)"/>
     </node>
 
