@@ -1,0 +1,39 @@
+--- a/internal/ceres/schur_complement_solver.cc
++++ b/internal/ceres/schur_complement_solver.cc
+@@ -29,6 +29,7 @@
+ // Author: sameeragarwal@google.com (Sameer Agarwal)
+
+ #include "ceres/schur_complement_solver.h"
++#include "../../../patches/ceres-solver/landmark_qr.hpp"
+
+ #include <algorithm>
+ #include <ctime>
+@@ -136,6 +137,28 @@
+   std::fill(x, x + A->num_cols(), 0.0);
+   event_logger.AddEvent("Setup");
+
++  const char* root = std::getenv("OKVIS_ROOT_BA");
++  if (options_.type == DENSE_SCHUR && root &&
++      (std::string_view(root) == "1" || std::string_view(root) == "mixed")) {
++    const int count = options_.elimination_groups[0];
++    const bool mixed = std::string_view(root) == "mixed";
++    okvis::landmark_qr::Reduction qr;
++    if (qr.build(*bs, count, A->num_cols(), A->values(), b, per_solve_options.D, mixed)) {
++      auto* dense = down_cast<BlockRandomAccessDenseMatrix*>(lhs_.get());
++      std::copy_n(qr.h.data(), qr.h.size(), dense->mutable_values());
++      std::copy_n(qr.g.data(), qr.g.size(), rhs_.data());
++      double* pose = x + 3*count;
++      const auto result = SolveReducedLinearSystem(per_solve_options, pose);
++      if (result.termination_type == LinearSolverTerminationType::SUCCESS &&
++          qr.recover(pose, x)) {
++        LOG_FIRST_N(INFO, 1) << "Landmark QR active, mixed=" << mixed
++                             << " landmarks=" << count << " retained=" << qr.h.rows();
++        return result;
++      }
++      std::fill(x, x + A->num_cols(), 0.0);
++    }
++    LOG_FIRST_N(WARNING, 1) << "Landmark QR unsupported or rank deficient, using Schur";
++  }
+   eliminator_->Eliminate(BlockSparseMatrixData(*A),
+                          b,
+                          per_solve_options.D,

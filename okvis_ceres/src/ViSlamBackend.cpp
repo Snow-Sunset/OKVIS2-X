@@ -16,6 +16,7 @@
  * @author Stefan Leutenegger
  */
 
+#include "root/Solver.hpp"
 #include <fstream>
 #include <string>
 #include <iostream>
@@ -44,6 +45,12 @@
 
 /// \brief okvis Main namespace of this package.
 namespace okvis {
+
+static bool pruneFixedLidar() {
+  static const char* setting = std::getenv("OKVIS_PRUNE_FIXED_LIDAR");
+  static const bool enabled = setting && std::string_view(setting) == "1";
+  return enabled;
+}
 
 static const double minDeltaT = 2.0; // [sec]
 static int numRealtimePoseGraphFrames = 12;
@@ -1017,9 +1024,18 @@ bool ViSlamBackend::applyStrategy(size_t numKeyframes,
           // -- messes up synchronising if concurrentlz loop-optimising
           const StateId freezeId = std::max(lastFreeze_, iter->first);
           // freezing of poses
+          const StateId previousFreeze = lastFreeze_;
           lastFreeze_ = freezeId;
           if(realtimeGraph_.states_.find(freezeId) != realtimeGraph_.states_.begin()) {
             realtimeGraph_.freezePosesUntil(freezeId);
+            // Only permanent window transitions, never the temporary pose-only
+            // solve. The independently owned full graph keeps all constraints.
+            if (pruneFixedLidar()) {
+              auto& states = realtimeGraph_.states_;
+              for (auto it = states.upper_bound(previousFreeze);
+                   it != states.end() && it->first.value() <= freezeId.value(); ++it)
+                realtimeGraph_.removeSubmapAlignmentConstraints(it->first, true);
+            }
           }
           // freezing of speed/bias
           realtimeGraph_.freezeSpeedAndBiasesUntil(freezeId);
@@ -1248,6 +1264,14 @@ void ViSlamBackend::optimiseRealtimeGraph(
         << " ordinal=" << depthFactors.numPairs();
   }
 
+  // QR requires an independent first group of landmark blocks.
+#ifdef OKVIS_CERES_SKIP_FIXED_RESIDUAL_EVALUATION
+  const char* rootSetting = std::getenv("OKVIS_ROOT_BA");
+  const bool useRoot = rootSetting && (std::string_view(rootSetting) == "1" ||
+                                       std::string_view(rootSetting) == "mixed");
+#else
+  constexpr bool useRoot = false;
+#endif
   // run the optimiser
   realtimeGraph_.options_.trust_region_strategy_type =
       refineStage ? ::ceres::LEVENBERG_MARQUARDT : ::ceres::DOGLEG;
@@ -1257,7 +1281,7 @@ void ViSlamBackend::optimiseRealtimeGraph(
     // Only the newest pose and speed/bias are variable (15-DoF); skip Schur elimination.
     realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_QR;
     realtimeGraph_.options_.linear_solver_ordering.reset();
-  } else if (stableOrdering_) {
+  } else if ((stableOrdering_ && !useRoot) || root::Solver::enabled(false)) {
     // Ceres sorts explicitly grouped blocks by address. Its automatic Schur
     // ordering instead starts from the program's parameter insertion order.
     realtimeGraph_.options_.linear_solver_type = ::ceres::DENSE_SCHUR;
@@ -1302,7 +1326,7 @@ void ViSlamBackend::optimiseRealtimeGraph(
   options.evaluate_fixed_residuals = verbose || options.check_gradients;
 #endif
   const auto cpuLibrary = options.dense_linear_algebra_library_type;
-  bool cudaSolve = realtimeCudaRequested_.value_or(cudaRequestedByEnvironment) && !realtimeCudaFailed_
+  bool cudaSolve = !root::Solver::enabled(false) && realtimeCudaRequested_.value_or(cudaRequestedByEnvironment) && !realtimeCudaFailed_
       && options.linear_solver_type == ::ceres::DENSE_SCHUR;
   if (cudaSolve && !::ceres::IsDenseLinearAlgebraLibraryTypeAvailable(::ceres::CUDA)) {
     LOG(WARNING) << "Ceres CUDA is unavailable in this build. Using the CPU solver.";
@@ -1351,6 +1375,14 @@ void ViSlamBackend::optimiseRealtimeGraph(
     const double postMs = s.postprocessor_time_in_seconds * 1000.0;
     const double minOverheadMs = std::max(0.0, totalMs - prepMs - resMs - jacMs - linMs - postMs);
     if (timings.enabled()) {
+      if (realtimeGraph_.usedRootSolver_) {
+        const auto& rootTimes = realtimeGraph_.rootSolver_->timings();
+        timings.record("root_cuda_projection", 1000. * rootTimes.cudaProjection);
+        timings.record("root_landmark_qr", 1000. * rootTimes.landmarkQr);
+        timings.record("root_reduced_solve", 1000. * rootTimes.reducedSolve);
+        timings.record("root_back_substitution", 1000. * rootTimes.backSubstitution);
+      }
+      // Keep the original totals comparable across solver selections.
       timings.record("ceres_total", totalMs);
       timings.record("ceres_preprocessor", prepMs);
       timings.record("ceres_residual_evaluation", resMs);
@@ -1360,12 +1392,13 @@ void ViSlamBackend::optimiseRealtimeGraph(
       timings.record("ceres_other_minimizer", minOverheadMs);
     }
     LOG_EVERY_N(INFO, 50)
-        << "Realtime Ceres: total=" << totalMs << "ms"
+        << (realtimeGraph_.usedRootSolver_ ? "Realtime BA: total=" : "Realtime Ceres: total=") << totalMs << "ms"
         << " (prep=" << prepMs << "ms, lin=" << linMs << "ms"
         << ", jac=" << jacMs << "ms, res=" << resMs << "ms"
         << ", min_other=" << minOverheadMs << "ms)"
         << " | steps=" << s.num_successful_steps << "/" << s.num_unsuccessful_steps
-        << " dense=" << ::ceres::DenseLinearAlgebraLibraryTypeToString(s.dense_linear_algebra_library_type)
+        << (realtimeGraph_.usedRootSolver_ ? " " + s.message : std::string(" dense=") +
+            ::ceres::DenseLinearAlgebraLibraryTypeToString(s.dense_linear_algebra_library_type))
         << " | res_blocks=" << s.num_residual_blocks_reduced
         << " eff_params=" << s.num_effective_parameters_reduced
         << " total_res_blocks=" << s.num_residual_blocks
@@ -2553,7 +2586,7 @@ void ViSlamBackend::optimiseFullGraph(int numIter, ::ceres::Solver::Summary &sum
                                            100*item.information);
     }
     fullGraph_.options().function_tolerance = 0.001;
-    fullGraph_.optimise(numIter/3, numThreads, verbose);
+    fullGraph_.optimise(numIter/3, numThreads, verbose, true);
     for(auto & item : fullGraphRelativePoseConstraints_) {
       fullGraph_.removeRelativePoseConstraint(item.pose_i, item.pose_j);
     }
@@ -2561,7 +2594,7 @@ void ViSlamBackend::optimiseFullGraph(int numIter, ::ceres::Solver::Summary &sum
   }
   fullGraph_.options().function_tolerance = 1e-6;
 
-  fullGraph_.optimise(numIter, numThreads, verbose);
+  fullGraph_.optimise(numIter, numThreads, verbose, true);
   summary = fullGraph_.summary();
   fullGraph_.updateLandmarks(); /// \todo check to do better
 
@@ -3332,14 +3365,31 @@ bool ViSlamBackend::addSubmapAlignmentConstraints(const SupereightMapType* subma
                                                   std::vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f>>& pointCloud,
                                                   std::vector<float> sensorError, bool isLidar, const std::string robustFunction,
                                                   PlaneMapPtr planeMap, bool usePointToPlane) {
+  bool accepted = true;
   if(!isLoopClosing_ && !isLoopClosureAvailable_){
-    fullGraph_.addSubmapAlignmentConstraints(submap_ptr, frame_A_id, frame_B_id, pointCloud, sensorError, isLidar, robustFunction, planeMap, usePointToPlane);
+    accepted = fullGraph_.addSubmapAlignmentConstraints(submap_ptr, frame_A_id, frame_B_id, pointCloud, sensorError, isLidar, robustFunction, planeMap, usePointToPlane);
   }
   else
   {
     addSubmapAlignmentBacklog_.push_back(AddSubmapAlignmentBacklog{submap_ptr, frame_A_id, frame_B_id, pointCloud, sensorError, isLidar, robustFunction, planeMap, usePointToPlane});
     LOG(INFO) << "full Graph is being optimized. don't add alignment constraints.";
   }
+  // Keep delayed scan and submap associations out of the monocular
+  // propagation loop. They still constrain the independently optimized graph.
+  static const bool globalOnly = [] {
+    const char* value = std::getenv("OKVIS_LIDAR_GLOBAL_ONLY");
+    return value && std::string_view(value) == "1";
+  }();
+  if (isLidar && usePointToPlane && globalOnly) {
+    LOG_FIRST_N(INFO, 1) << "LiDAR plane factors routed to the full graph only";
+    return accepted;
+  }
+  // An asynchronous map-to-map batch may arrive after both endpoints froze.
+  if (pruneFixedLidar() && isLidar && frame_A_id <= lastFreeze_.value()
+      && frame_B_id <= lastFreeze_.value() && realtimeGraph_.states_.count(StateId(frame_A_id))
+      && realtimeGraph_.states_.count(StateId(frame_B_id))
+      && realtimeGraph_.states_.at(StateId(frame_A_id)).pose->fixed()
+      && realtimeGraph_.states_.at(StateId(frame_B_id)).pose->fixed()) return true;
   return realtimeGraph_.addSubmapAlignmentConstraints(submap_ptr, frame_A_id, frame_B_id, pointCloud, sensorError, isLidar, robustFunction, planeMap, usePointToPlane);
 }
 

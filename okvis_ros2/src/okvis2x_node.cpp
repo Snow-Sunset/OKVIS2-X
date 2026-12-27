@@ -23,8 +23,10 @@
 #include <functional>
 #include <iostream>
 #include <fstream>
-#include <stdlib.h>
-#include <iostream>
+#include <cstdlib>
+#include <chrono>
+#include <stdexcept>
+#include <opencv2/core.hpp>
 #include <signal.h>
 #include <thread>
 
@@ -49,6 +51,11 @@
 #include <std_srvs/srv/set_bool.hpp>
 
 
+#ifdef OKVIS_HAS_OPENBLAS
+extern "C" void openblas_set_num_threads(int);
+extern "C" int openblas_get_num_threads();
+#endif
+
 std::atomic_bool shtdown; ///< Shutdown requested?
 
 /// \brief Main
@@ -56,6 +63,10 @@ std::atomic_bool shtdown; ///< Shutdown requested?
 /// \param argv argv.
 int main(int argc, char **argv) {
 
+  // BLAS can be initialized before main(). Limit nested parallelism explicitly.
+#ifdef OKVIS_HAS_OPENBLAS
+  openblas_set_num_threads(1);
+#endif
   google::InitGoogleLogging(argv[0]);
   FLAGS_stderrthreshold = 0;  // INFO: 0, WARNING: 1, ERROR: 2, FATAL: 3
   FLAGS_colorlogtostderr = 1;
@@ -96,6 +107,24 @@ int main(int argc, char **argv) {
     LOG(ERROR) << "ros parameter 'se_config_filename' not set";
     return EXIT_FAILURE;
   }
+  cv::FileStorage runtime(configFilename, cv::FileStorage::READ);
+  const auto perf = runtime["performance_parameters"];
+  auto integer = [&](const char* key, int fallback, int lo, int hi) {
+    if (perf.empty()) return fallback;
+    const auto value = perf[key];
+    if (value.empty()) return fallback;
+    if (!value.isInt() || int(value) < lo || int(value) > hi)
+      throw std::invalid_argument(std::string("invalid performance_parameters.") + key);
+    return int(value);
+  };
+  cv::setNumThreads(integer("opencv_threads", 1, 1, 128));
+#ifdef OKVIS_HAS_OPENBLAS
+  openblas_set_num_threads(integer("openblas_threads", 1, 1, 128));
+  LOG(INFO) << "OpenBLAS threads=" << openblas_get_num_threads()
+            << " OpenCV threads=" << cv::getNumThreads();
+#endif
+  const bool onDemand = integer("visualization_on_demand", 1, 0, 1);
+  const int maxFps = integer("visualization_max_fps", 5, 0, 120);
   okvis::ViParametersReader viParametersReader(configFilename);
   okvis::ViParameters parameters;
   viParametersReader.getParameters(parameters);
@@ -385,8 +414,8 @@ int main(int argc, char **argv) {
 
     // Sensor callbacks must remain responsive while processFrame() is busy.
     // LiDAR decoding is further isolated by Subscriber's dedicated worker.
+    executor.add_node(node);
     if (useAsynchronousSensorExecutor) {
-      executor.add_node(node);
       executorThread = std::thread([&]() {
         try {
           executor.spin();
@@ -397,9 +426,23 @@ int main(int argc, char **argv) {
       });
     }
 
+    auto nextCheck = std::chrono::steady_clock::now();
     // Main loop
     while (!shtdown.load(std::memory_order_relaxed) && rclcpp::ok()) {
-      if (!useAsynchronousSensorExecutor) rclcpp::spin_some(node);
+      if (!useAsynchronousSensorExecutor) executor.spin_some();
+      const auto now = std::chrono::steady_clock::now();
+      if (parameters.output.display_matches && now >= nextCheck) {
+        bool draw = !onDemand;
+        for (size_t i = 0; !draw && i < parameters.nCameraSystem.numCameras(); ++i) {
+          const auto name = std::string(parameters.nCameraSystem.cameraType(i).isColour ?
+              "rgb" : "cam") + std::to_string(i);
+          for (const auto* suffix : {"_matches", "_tracks"})
+            for (const auto* transport : {"", "/compressed", "/theora", "/zstd"})
+              draw |= node->count_subscribers(name + suffix + transport) > 0;
+        }
+        estimator.setMatchDisplay(draw, maxFps);
+        nextCheck = now + std::chrono::milliseconds(500);
+      }
       const bool processed = estimator.processFrame();
       if (!processed) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       std::map<std::string, cv::Mat> images;

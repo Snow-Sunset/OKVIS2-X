@@ -23,6 +23,7 @@
 
 #ifdef OKVIS_USE_HFNET
 #include "HfNetCuda.hpp"
+#include "VioCuda.hpp"
 #include "TensorRtLogger.hpp"
 #include <cuda_runtime_api.h>
 #endif
@@ -300,13 +301,27 @@ std::vector<HfNetMatch> LightGlueMatcher::match(const cv::Size& size,
   const auto& in = r.bindings[r.inputIdx];
   const auto& out = r.bindings[impl_->output];
   const bool submitted = cudaMemcpyAsync(in.devicePtr, impl_->features.data(), in.byteSize,
-      cudaMemcpyHostToDevice, r.stream) == cudaSuccess && r.context->enqueueV3(r.stream) &&
-      cudaMemcpyAsync(impl_->scores.data, out.devicePtr, out.byteSize,
-                      cudaMemcpyDeviceToHost, r.stream) == cudaSuccess;
-  if (cudaStreamSynchronize(r.stream) != cudaSuccess || !submitted)
-    throw std::runtime_error("LightGlue TensorRT inference failed");
-  auto matches = mutualAssignments(impl_->scores(cv::Rect(0, 0, int(current.size()), int(previous.size()))),
-                                   impl_->threshold);
+      cudaMemcpyHostToDevice, r.stream) == cudaSuccess && r.context->enqueueV3(r.stream);
+  if (!submitted) {
+    vio_cuda::wait(r.stream);
+    throw std::runtime_error("LightGlue TensorRT submission failed");
+  }
+  std::vector<HfNetMatch> matches;
+  const auto* compact = vio_cuda::enabled("OKVIS_CUDA_LIGHTGLUE") ?
+      vio_cuda::mutual(static_cast<const float*>(out.devicePtr), int(previous.size()),
+                       int(current.size()), n, impl_->threshold, r.stream) : nullptr;
+  if (compact) {
+    LOG_FIRST_N(INFO, 1) << "CUDA mutual LightGlue matching active";
+    for (int i = 0; i < int(previous.size()); ++i)
+      if (compact[i].index >= 0) matches.push_back({i, compact[i].index, compact[i].cost});
+  } else {
+    const auto copy = cudaMemcpyAsync(impl_->scores.data, out.devicePtr, out.byteSize,
+                                      cudaMemcpyDeviceToHost, r.stream);
+    if (!vio_cuda::wait(r.stream) || copy != cudaSuccess)
+      throw std::runtime_error("LightGlue TensorRT inference failed");
+    matches = mutualAssignments(impl_->scores(cv::Rect(0, 0, int(current.size()), int(previous.size()))),
+                                impl_->threshold);
+  }
   LOG_EVERY_N(INFO, 100) << "LightGlue matches=" << matches.size() << " previous=" << previous.size()
                          << " current=" << current.size() << " threshold=" << impl_->threshold;
   return matches;
@@ -420,21 +435,27 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
     cv::cvtColor(grayImage, gray, cv::COLOR_BGR2GRAY);
   }
 
-  cv::Mat* resizedPtr = &gray;
-  if (gray.cols != runner.inputW || gray.rows != runner.inputH) {
-    cv::resize(gray, runner.resizedScratch, cv::Size(runner.inputW, runner.inputH), 0, 0, cv::INTER_AREA);
-    resizedPtr = &runner.resizedScratch;
-  }
-  resizedPtr->convertTo(runner.inputFloatScratch, CV_32FC1);
-  if (!runner.inputFloatScratch.isContinuous()) runner.inputFloatScratch = runner.inputFloatScratch.clone();
-
   const auto& inBinding = runner.bindings[size_t(runner.inputIdx)];
   const auto& scoreBinding = runner.bindings[size_t(impl_->scoreOutputIdx)];
   const auto& descBinding = runner.bindings[size_t(impl_->descOutputIdx)];
 
-  if (cudaMemcpyAsync(inBinding.devicePtr, runner.inputFloatScratch.ptr<float>(),
-                      inBinding.byteSize, cudaMemcpyHostToDevice, runner.stream) != cudaSuccess) {
-    return false;
+  if (impl_->config.superPoint && gray.type() == CV_8UC1 &&
+      vio_cuda::enabled("OKVIS_CUDA_PREPROCESS") &&
+      vio_cuda::prepare(gray.data, gray.step, gray.cols, gray.rows,
+                        static_cast<float*>(inBinding.devicePtr), runner.inputW, runner.inputH, runner.stream)) {
+    LOG_FIRST_N(INFO, 1) << "CUDA area resize active";
+  } else {
+    cv::Mat* resizedPtr = &gray;
+    if (gray.cols != runner.inputW || gray.rows != runner.inputH) {
+      cv::resize(gray, runner.resizedScratch, cv::Size(runner.inputW, runner.inputH), 0, 0, cv::INTER_AREA);
+      resizedPtr = &runner.resizedScratch;
+    }
+    resizedPtr->convertTo(runner.inputFloatScratch, CV_32FC1);
+    if (!runner.inputFloatScratch.isContinuous()) runner.inputFloatScratch = runner.inputFloatScratch.clone();
+    if (cudaMemcpyAsync(inBinding.devicePtr, runner.inputFloatScratch.ptr<float>(),
+                        inBinding.byteSize, cudaMemcpyHostToDevice, runner.stream) != cudaSuccess) {
+      return false;
+    }
   }
   if (!runner.context->enqueueV3(runner.stream)) {
     cudaStreamSynchronize(runner.stream);
@@ -450,8 +471,8 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
         scoreBinding.byteSize, cudaMemcpyDeviceToHost, runner.stream) == cudaSuccess
         && cudaMemcpyAsync(descHost.data(), descBinding.devicePtr, descBinding.byteSize,
                           cudaMemcpyDeviceToHost, runner.stream) == cudaSuccess;
-    const auto status = cudaStreamSynchronize(runner.stream);
-    return submitted && status == cudaSuccess;
+    const bool ready = vio_cuda::wait(runner.stream);
+    return submitted && ready;
   };
 
   // Input and dense score shapes were checked when loading the engines.
@@ -475,7 +496,7 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
   };
   const hfnet_cuda::Maps maps{static_cast<const float*>(scoreBinding.devicePtr),
       static_cast<const float*>(descBinding.devicePtr), scoreW, scoreH, descW, descH, descNchw,
-      impl_->config.superPoint};
+      impl_->config.superPoint, vio_cuda::enabled("OKVIS_CUDA_SP_HOST_NORM")};
   if (runner.cudaPostprocessor) {
     hfnet_cuda::Postprocessor::Result output;
     if (runner.cudaPostprocessor->run(maps, threshold, nmsR, maxKeypoints,
@@ -489,6 +510,8 @@ bool HfNetExtractor::extractLocal(const cv::Mat& grayImage,
                     size_t(output.count) * kHfNetDescriptorDim * sizeof(float));
       }
       for (int i = 0; i < output.count; ++i) {
+        // Reuse the reference Eigen reduction order for bitwise reproducibility.
+        if (maps.hostNormalization) hfnetL2Normalize(descriptors.ptr<float>(i), kHfNetDescriptorDim);
         const auto& point = output.points[i];
         addKeypoint(point.x, point.y, point.score);
       }
@@ -658,7 +681,7 @@ bool HfNetExtractor::extractGlobal(const cv::Mat& grayImage,
       !runner.context->enqueueV3(runner.stream) ||
       cudaMemcpyAsync(globalDescriptor.data(), outBinding.devicePtr,
                       outBinding.byteSize, cudaMemcpyDeviceToHost, runner.stream) != cudaSuccess ||
-      cudaStreamSynchronize(runner.stream) != cudaSuccess) {
+      !vio_cuda::wait(runner.stream)) {
     globalDescriptor.clear();
     return false;
   }

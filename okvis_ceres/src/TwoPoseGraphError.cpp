@@ -16,6 +16,7 @@
  * @author Stefan Leutenegger
  */
 
+#include "root/Marginalization.hpp"
 #include <okvis/PseudoInverse.hpp>
 #include <okvis/ceres/TwoPoseGraphError.hpp>
 #include <okvis/ceres/ReprojectionError.hpp>
@@ -176,6 +177,8 @@ bool TwoPoseStandardGraphError::compute() {
   const okvis::kinematics::Transformation T_S0W = T_WS0.inverse();
 
   // go through all the error terms and construct GN system
+  const bool squareRoot = root::useRootMarginalization();
+  root::Marginalization prior(H00_.rows());
   bool relPoseSet = false;
   Eigen::Matrix<double, 6, 6> mH = Eigen::Matrix<double, 6, 6>::Zero();
   Eigen::Matrix<double, 6, 1> mb = Eigen::Matrix<double, 6, 1>::Zero();
@@ -208,6 +211,7 @@ bool TwoPoseStandardGraphError::compute() {
     // keep track of minimal distance
     const double minDist = hp_S0[2] / hp_S0[3];
 
+    if (squareRoot) prior.begin(observations.second.size());
     // process all its observations
     for (auto &observation : observations.second) {
       const uint64_t id0 = observation.keypointIdentifier.frameId;
@@ -240,6 +244,7 @@ bool TwoPoseStandardGraphError::compute() {
       double *jacobians[3];
       double *minimalJacobians[3];
       if (isReference) {
+        minimalJacobian0.setZero();
         jacobians[0] = nullptr;
         minimalJacobians[0] = nullptr;
       } else {
@@ -337,21 +342,29 @@ bool TwoPoseStandardGraphError::compute() {
           residual *= residual_scaling;
         }
 
-        // construct GN system: add
-        if (!isReference) {
-          H00 += minimalJacobian0.transpose() * minimalJacobian0;
-          b0 -= minimalJacobian0.transpose() * residual;
-          H01 += minimalJacobian0.transpose() * minimalJacobian1;
-        }
+        if (squareRoot) {
+          prior.add(minimalJacobian1, minimalJacobian0, residual);
+        } else {
+          // construct GN system: add
+          if (!isReference) {
+            H00 += minimalJacobian0.transpose() * minimalJacobian0;
+            b0 -= minimalJacobian0.transpose() * residual;
+            H01 += minimalJacobian0.transpose() * minimalJacobian1;
+          }
 
-        H11 += minimalJacobian1.transpose() * minimalJacobian1;
-        b1 -= minimalJacobian1.transpose() * residual;
+          H11 += minimalJacobian1.transpose() * minimalJacobian1;
+          b1 -= minimalJacobian1.transpose() * residual;
+        }
       }
 
       // book-keeping: remove/mark internal
       observation.isMarginalised = true;
     }
 
+    if (squareRoot) {
+      prior.eliminate(minDist);
+      continue;
+    }
     // now marginalise out
     const Eigen::Matrix<double, 6, 3> W = H01;
     const Eigen::Matrix3d V = H11;
@@ -368,22 +381,31 @@ bool TwoPoseStandardGraphError::compute() {
       mb += M * (V_inv_sqrt.transpose() * b1);
     }
   }
-  H00_ -= mH;
-  b0_ -= mb;
+  if (squareRoot) {
+    prior.finish();
+    J_ = prior.J;
+    DeltaX_ = prior.delta;
+    // Only for the existing covariance and archive interfaces.
+    H00_.noalias() = J_.transpose() * J_;
+    b0_.noalias() = -H00_ * DeltaX_;
+  } else {
+    H00_ -= mH;
+    b0_ -= mb;
 
-  // Compute virtual error and relative Covariance
-  // this might be a singular system and we need a decomposition to supply a Jacobian to ceres;
-  // therefore we use eigendecomposition
-  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> saes(H00_);
-  const double tol = 1.0e-8 * double(H00_.cols()) * saes.eigenvalues().array().maxCoeff();
-  const Eigen::Matrix<double, 6, 1> D_sqrt = Eigen::Matrix<double, 6, 1>(
-    (saes.eigenvalues().array() > tol).select(saes.eigenvalues().array().sqrt(), 0));
-  const Eigen::Matrix<double, 6, 1> D_inv_sqrt = Eigen::Matrix<double, 6, 1>(
-    (saes.eigenvalues().array() > tol).select(saes.eigenvalues().array().inverse().sqrt(), 0));
+    // Compute virtual error and relative Covariance
+    // this might be a singular system and we need a decomposition to supply a Jacobian to ceres;
+    // therefore we use eigendecomposition
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> saes(H00_);
+    const double tol = 1.0e-8 * double(H00_.cols()) * saes.eigenvalues().array().maxCoeff();
+    const Eigen::Matrix<double, 6, 1> D_sqrt = Eigen::Matrix<double, 6, 1>(
+      (saes.eigenvalues().array() > tol).select(saes.eigenvalues().array().sqrt(), 0));
+    const Eigen::Matrix<double, 6, 1> D_inv_sqrt = Eigen::Matrix<double, 6, 1>(
+      (saes.eigenvalues().array() > tol).select(saes.eigenvalues().array().inverse().sqrt(), 0));
 
-  J_ = D_sqrt.asDiagonal() * saes.eigenvectors().transpose();
-  const Eigen::Matrix<double,6,6> M = saes.eigenvectors() * D_inv_sqrt.asDiagonal();
-  DeltaX_ = -M * (M.transpose() * b0_);
+    J_ = D_sqrt.asDiagonal() * saes.eigenvectors().transpose();
+    const Eigen::Matrix<double,6,6> M = saes.eigenvectors() * D_inv_sqrt.asDiagonal();
+    DeltaX_ = -M * (M.transpose() * b0_);
+  }
 
   // book-keeping: sizes
   sparseSize_ = 0;

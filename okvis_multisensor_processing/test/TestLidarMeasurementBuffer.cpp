@@ -62,6 +62,24 @@ int main() {
     }
     {
       okvis::LidarMeasurementBuffer buffer;
+      buffer.configureMemory(3);
+      for (int i=0; i<4; ++i) {
+        okvis::LidarMeasurementBatch scan(2);
+        for (int k=0; k<2; ++k) scan[k].timeStamp = okvis::Time(7,2*i+k);
+        buffer.PushBatch(scan);
+      }
+      const auto stats = buffer.statistics();
+      if (stats.pendingScans != 3 || stats.queued != 6 || stats.dropped != 2 ||
+          stats.droppedScans != 1 || stats.frontScanEnd != okvis::Time(7,3))
+        throw std::runtime_error("Bounded scan history accounting failed");
+      okvis::LidarMeasurementBatch all;
+      if (buffer.PopUpTo(okvis::Time(8,0),9,&all) != 6 || !buffer.Empty())
+        throw std::runtime_error("Cannot drain scan history");
+      for (int k=0; k<6; ++k)
+        if (all[k].timeStamp != okvis::Time(7,2+k)) throw std::runtime_error("Incorrect FIFO order");
+    }
+    {
+      okvis::LidarMeasurementBuffer buffer;
       buffer.configureMemory();
       for (int i = 0; i < 12; ++i) {
         okvis::LidarMeasurement measurement;

@@ -97,6 +97,10 @@
 #include <okvis/internal/Network.hpp>
 #include <okvis/DescriptorMatching.hpp>
 #include <okvis/TemporalMatching.hpp>
+#ifdef OKVIS_USE_HFNET
+#include "VioCuda.hpp"
+#include <type_traits>
+#endif
 
 /// \brief okvis Main namespace of this package.
 namespace okvis {
@@ -1998,6 +2002,28 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
     descriptorPool[im] = cv::Mat(
         int(numDescriptorsToKeep) * int(pointMap.size()), descCols, descType);
     uchar* dataPtr = descriptorPool[im].data;
+#ifdef OKVIS_USE_HFNET
+    const vio_cuda::Pixel* projected = nullptr;
+    if constexpr (std::is_same_v<CAMERA_GEOMETRY,
+                  cameras::PinholeCamera<cameras::RadialTangentialDistortion>>) {
+      if (pointMap.size() >= 256 && vio_cuda::enabled("OKVIS_CUDA_MAP")) {
+        Eigen::VectorXd intrinsics;
+        multiFrame->geometryAs<CAMERA_GEOMETRY>(im)->getIntrinsics(intrinsics);
+        if (intrinsics.size() == 8) {
+          vio_cuda::Calibration calibration;
+          std::copy_n(intrinsics.data(), 8, calibration.k);
+          std::vector<vio_cuda::Point> points;
+          points.reserve(pointMap.size());
+          for (const auto& lm : pointMap) {
+            const Eigen::Vector4d p = T_CW1 * Eigen::Vector4d(lm.estimate.point);
+            points.push_back({p.x(), p.y(), p.z(), p.w()});
+          }
+          projected = vio_cuda::project(points.data(), int(points.size()), calibration);
+          if (projected) { LOG_FIRST_N(INFO, 1) << "CUDA RadTan projection active"; }
+        }
+      }
+    }
+#endif
     for (const auto& landmark : pointMap) {
       const LandmarkId landmarkId = landmark.id;
       if (linkedLandmarks.count(landmarkId)) continue;
@@ -2017,13 +2043,18 @@ int Frontend::matchToMap(Estimator &estimator, const okvis::ViParameters& params
       const Eigen::Vector3d e_W = r_W.normalized();
       const double r = std::max(0.01, r_W.norm());
 
-      const Eigen::Vector4d hp_C = T_CW1*hp_W;
       Eigen::Vector2d kp;
-      const cameras::ProjectionStatus status = multiFrame->geometryAs<CAMERA_GEOMETRY>(im)
-                                                 ->projectHomogeneous(hp_C, &kp);
-      if(status == cameras::ProjectionStatus::Invalid
-          || status == cameras::ProjectionStatus::Behind) {
-        continue;
+#ifdef OKVIS_USE_HFNET
+      const auto* pixel = projected ? projected + (&landmark - pointMap.data()) : nullptr;
+      if (pixel && std::isfinite(pixel->u) && std::isfinite(pixel->v)) {
+        kp << pixel->u, pixel->v;
+      } else
+#endif
+      {
+        const auto status = multiFrame->geometryAs<CAMERA_GEOMETRY>(im)
+                              ->projectHomogeneous(T_CW1*hp_W, &kp);
+        if (status == cameras::ProjectionStatus::Invalid ||
+            status == cameras::ProjectionStatus::Behind) continue;
       }
 
       if (kp[0] < -reprThreshold)
@@ -2615,53 +2646,100 @@ void Frontend::matchToMapByThread(
   std::vector<double> secondBest(spanK, 1e9);
   std::vector<double> bestRepr(spanK, 0.0);
   const double initialMaxDist = spanK > 0 ? distances[startK] : 1e9;
-  for(auto it = landmarksToMatch.begin(); it != landmarksToMatch.end(); ++it) {
-
-    if(!it->second.is3d) {
-      continue;
+  bool matched = false;
+#ifdef OKVIS_USE_HFNET
+  if (useFloatDesc && numThreads == 1 && landmarksToMatch.size() >= 64 &&
+      vio_cuda::enabled("OKVIS_CUDA_MAP")) {
+    std::vector<vio_cuda::Pixel> keys(numKeypoints);
+    for (size_t k = 0; k < numKeypoints; ++k)
+      keys[k] = {use[k] ? keypoints(0, k) : NAN, keypoints(1, k)};
+    std::vector<LandmarkId> ids;
+    std::vector<vio_cuda::Landmark> map;
+    std::vector<float> train;
+    train.reserve(3 * landmarksToMatch.size() * kHfNetDescriptorDim);
+    int rows = 0;
+    for (const auto& [id, lm] : landmarksToMatch) {
+      if (!lm.is3d || (loopClosureLandmarksToUseExclusively &&
+                       !loopClosureLandmarksToUseExclusively->count(id))) continue;
+      const auto& d = lm.descriptors;
+      if (d.step[0] != descRowBytes) {
+        map.clear();
+        break;
+      }
+      const int first = rows;
+      const auto* values = d.ptr<float>();
+      train.insert(train.end(), values, values + d.total());
+      map.push_back({{lm.projection.x(), lm.projection.y()}, first, d.rows});
+      rows += d.rows;
+      ids.push_back(id);
     }
-
-    if(loopClosureLandmarksToUseExclusively) {
-      if(!loopClosureLandmarksToUseExclusively->count(it->first)) {
-        continue; // skip non-loop-closure points in this case
+    if (!map.empty()) {
+      const auto* result = vio_cuda::search(keys.data(), reinterpret_cast<const float*>(ddata),
+          int(numKeypoints), map.data(), int(map.size()), train.data(),
+          rows, reprojectionThresholdSq, initialMaxDist);
+      if (result) {
+        LOG_FIRST_N(INFO, 1) << "CUDA map descriptor search active";
+        matched = true;
+        for (size_t k = 0; k < numKeypoints; ++k) {
+          if (result[k].index < 0) continue;
+          distances[k] = result[k].best;
+          lmIds[k] = ids.at(result[k].index);
+          bestRepr[k] = result[k].reprojection;
+          secondBest[k] = result[k].second;
+        }
       }
     }
+  }
+#endif
+  if (!matched) {
+    for(auto it = landmarksToMatch.begin(); it != landmarksToMatch.end(); ++it) {
 
-    // match all present descriptors
-    const Eigen::Vector2d projection = it->second.projection;
-    for(size_t k = startK; k < endK; k++) {
-
-      if(!use[k]) {
+      if(!it->second.is3d) {
         continue;
       }
 
-      // also check image distance, unless tracking lost.
-      const Eigen::Vector2d reprDist = projection - keypoints.col(k);
-      const double reprDistSq = reprDist.dot(reprDist);
-      if (reprDistSq > reprojectionThresholdSq) {
-        continue;
+      if(loopClosureLandmarksToUseExclusively) {
+        if(!loopClosureLandmarksToUseExclusively->count(it->first)) {
+          continue; // skip non-loop-closure points in this case
+        }
       }
 
-      const uchar* descriptorK = ddata + k * descRowBytes;
-      double lmMinDist = 1e9;
-      for(int d = 0; d<it->second.descriptors.rows; ++d) {
-        const double dist = descriptorMatchMetric(
-            descriptorK,
-            it->second.descriptors.ptr(d), useFloatDesc);
-        if(dist < lmMinDist) {
-          lmMinDist = dist;
+      // match all present descriptors
+      const Eigen::Vector2d projection = it->second.projection;
+      for(size_t k = startK; k < endK; k++) {
+
+        if(!use[k]) {
+          continue;
         }
-      }
-      const size_t localIdx = k - startK;
-      if(lmMinDist < distances[k]) {
-        if (lmIds[k].isInitialised() && distances[k] < secondBest[localIdx]) {
-          secondBest[localIdx] = distances[k];
+
+        // also check image distance, unless tracking lost.
+        const Eigen::Vector2d reprDist = projection - keypoints.col(k);
+        const double reprDistSq = reprDist.dot(reprDist);
+        if (reprDistSq > reprojectionThresholdSq) {
+          continue;
         }
-        distances[k] = lmMinDist;
-        lmIds[k] = it->first;
-        bestRepr[localIdx] = std::sqrt(reprDistSq);
-      } else if (lmMinDist < secondBest[localIdx]) {
-        secondBest[localIdx] = lmMinDist;
+
+        const uchar* descriptorK = ddata + k * descRowBytes;
+        double lmMinDist = 1e9;
+        for(int d = 0; d<it->second.descriptors.rows; ++d) {
+          const double dist = descriptorMatchMetric(
+              descriptorK,
+              it->second.descriptors.ptr(d), useFloatDesc);
+          if(dist < lmMinDist) {
+            lmMinDist = dist;
+          }
+        }
+        const size_t localIdx = k - startK;
+        if(lmMinDist < distances[k]) {
+          if (lmIds[k].isInitialised() && distances[k] < secondBest[localIdx]) {
+            secondBest[localIdx] = distances[k];
+          }
+          distances[k] = lmMinDist;
+          lmIds[k] = it->first;
+          bestRepr[localIdx] = std::sqrt(reprDistSq);
+        } else if (lmMinDist < secondBest[localIdx]) {
+          secondBest[localIdx] = lmMinDist;
+        }
       }
     }
   }
@@ -3354,8 +3432,43 @@ bool Frontend::runRansac3d2d(
   // Match temporalRansac's deterministic sampling for single-camera comparisons.
   const bool fixedSeed = temporalParameters_.use_monocular_multiview
       && temporalParameters_.use_temporal_tracking && nCameraSystem.numUsedCameras() == 1;
-  std::shared_ptr<AbsoluteModel> absposeproblem_ptr(
-        new AbsoluteModel(adapter, AbsoluteModel::Algorithm::GP3P, !fixedSeed));
+  std::shared_ptr<AbsoluteModel> absposeproblem_ptr;
+#ifdef OKVIS_USE_HFNET
+  // Keep GP3P, hypotheses, sampling order and stopping criteria in OpenGV.
+  struct GpuScorer final : AbsoluteModel {
+    using AbsoluteModel::AbsoluteModel;
+    void getSelectedDistancesToModel(const model_t& model, const std::vector<int>& indices,
+                                     std::vector<double>& scores) const override {
+      if (indices.size() >= 64) {
+        auto& a = adapterDerived_;
+        std::vector<vio_cuda::Observation> input(indices.size());
+        for (size_t i = 0; i < indices.size(); ++i) {
+          const int k = indices[i];
+          std::copy_n(a.getPoint(k).data(), 3, input[i].xyz);
+          std::copy_n(a.getBearingVector(k).data(), 3, input[i].bearing);
+          input[i].variance = a.getSigmaAngle(k);
+        }
+        const Eigen::Matrix3d R = a.getCamRotation(indices.front()).transpose();
+        Eigen::Matrix<double, 3, 4> T;
+        T.leftCols<3>() = R * model.leftCols<3>().transpose();
+        T.col(3) = -T.leftCols<3>() * model.col(3) - R * a.getCamOffset(indices.front());
+        vio_cuda::Pose pose;
+        for (int j = 0; j < 3; ++j)
+          for (int k = 0; k < 4; ++k) pose.row[j][k] = T(j,k);
+        if (auto* values = vio_cuda::score(input.data(), int(input.size()), pose)) {
+          LOG_FIRST_N(INFO, 1) << "CUDA GP3P scoring active";
+          scores.insert(scores.end(), values, values + input.size());
+          return;
+        }
+      }
+      AbsoluteModel::getSelectedDistancesToModel(model, indices, scores);
+    }
+  };
+  if (nCameraSystem.numCameras() == 1 && vio_cuda::enabled("OKVIS_CUDA_RANSAC"))
+    absposeproblem_ptr = std::make_shared<GpuScorer>(adapter, AbsoluteModel::Algorithm::GP3P, !fixedSeed);
+  else
+#endif
+    absposeproblem_ptr = std::make_shared<AbsoluteModel>(adapter, AbsoluteModel::Algorithm::GP3P, !fixedSeed);
   ransac.sac_model_ = absposeproblem_ptr;
   ransac.threshold_ = 16;
   ransac.max_iterations_ = 80;

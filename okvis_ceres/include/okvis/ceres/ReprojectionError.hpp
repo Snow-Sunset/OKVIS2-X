@@ -68,6 +68,9 @@ class ReprojectionError : public ReprojectionError2dBase
   /// \brief Trivial destructor.
   virtual ~ReprojectionError() override = default;
 
+  const camera_geometry_t& geometry() const { return *cameraGeometry_; }
+  const covariance_t& squareRootInformation() const { return squareRootInformation_; }
+
   // setters
   /// \brief Set the measurement.
   /// @param[in] measurement The measurement.

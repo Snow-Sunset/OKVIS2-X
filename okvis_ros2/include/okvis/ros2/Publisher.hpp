@@ -241,6 +241,8 @@ class Publisher
   okvis::ThreadedPublisher::PublisherHandle<nav_msgs::msg::Path> pubFrontendPath_;
   /// \brief The publisher for the transform.
   okvis::ThreadedPublisher::PublisherHandle<geometry_msgs::msg::TransformStamped> pubTransform_;
+  /// Optional current pose for RViz. Keep historical body_<id> updates off TF.
+  std::unique_ptr<tf2_ros::TransformBroadcaster> bodyTf_;
   /// \brief The publisher for a robot / camera mesh.
   okvis::ThreadedPublisher::PublisherHandle<visualization_msgs::msg::Marker> pubMesh_;
   /// \brief The publisher for submap meshes.

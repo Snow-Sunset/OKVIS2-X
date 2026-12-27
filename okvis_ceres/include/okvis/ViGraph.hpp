@@ -69,6 +69,7 @@
 
 /// \brief okvis Main namespace of this package.
 namespace okvis {
+namespace root { class Solver; }
 
   /// GPS (Re-)Initialization Status
   enum gpsStatus{
@@ -740,8 +741,9 @@ class ViGraph
    * @param[in] maxIterations Maximum number of iterations.
    * @param[in] numThreads Number of threads.
    * @param[in] verbose Print out optimisation progress and result, if true.
+   * @param[in] global Use the full-graph solver selection and sparse reduced system.
    */
-  void optimise(int maxIterations, int numThreads, bool verbose);
+  void optimise(int maxIterations, int numThreads, bool verbose, bool global = false);
 
   /// \brief Set a limit for realtime-ish operation.
   /// \param timeLimit Maximum time allowed [s].
@@ -765,7 +767,7 @@ class ViGraph
   void configureObservationArchive(const std::string& directory);
   void archiveTwoPoseObservations(StateId stateId);
   /// Remove laser factors from Ceres and both endpoint ownership lists.
-  void removeSubmapAlignmentConstraints(StateId stateId);
+  void removeSubmapAlignmentConstraints(StateId stateId, bool fixedPairsOnly = false);
 
 protected:
 
@@ -919,6 +921,8 @@ protected:
 
   /// \brief Ceres optimization summary
   ::ceres::Solver::Summary summary_;
+  std::shared_ptr<root::Solver> rootSolver_;
+  bool usedRootSolver_ = false;
 
   // loss function for reprojection errors
   std::shared_ptr< ::ceres::LossFunction> cauchyLossFunctionPtr_; ///< Cauchy loss.

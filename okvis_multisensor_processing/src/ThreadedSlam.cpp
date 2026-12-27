@@ -1227,7 +1227,9 @@ bool ThreadedSlam::processBackendFrame() {
   bool kfPrior = false;
   if(submapConfig_.useMap2LiveFactors && parameters_.lidar){
     const bool lidarPrior = needsNewLidarKeyframe();
-    kfPrior = kfPrior || lidarPrior;
+    // A low-overlap sequence can otherwise fill the entire monocular window
+    // with nearly co-located views. Still notify the submapper of the event.
+    kfPrior = lidarPrior && !submapConfig_.lidarVisualKeyframes;
     if(lidarPrior) {
       lidarKeyframes_.insert(StateId(multiFrame->id()));
     }
@@ -1537,7 +1539,7 @@ void ThreadedSlam::optimisePublishMarginalise(MultiFramePtr multiFrame,
     overheadImages_.PushNonBlockingDroppingIfFull(image,1);
     visualisation1Timer.stop();
   }
-  if(parameters_.output.display_matches) {
+  if(parameters_.output.display_matches && displayIntervalMs_.load() >= 0) {
     auto stage = stages.measure("prepare_match_image");
     TimerSwitchable visualisation2Timer("6.2 Prepare visualising matches");
     // draw matches
@@ -1642,11 +1644,16 @@ bool ThreadedSlam::needsNewLidarKeyframe()
 // Loop to process visualisations.
 void ThreadedSlam::visualisationLoop(bool frontendTracking)
 {
+  auto next = std::chrono::steady_clock::now();
   auto& input = frontendTracking ? trackingVisualisationData_ : visualisationData_;
   auto& output = frontendTracking ? trackingVisualisationImages_ : visualisationImages_;
   while (!shutdown_) {
     ViVisualizer::VisualizationData::Ptr visualisationData;
     if(input.PopBlocking(&visualisationData)) {
+      const int interval = displayIntervalMs_.load();
+      const auto now = std::chrono::steady_clock::now();
+      if (interval < 0 || now < next) continue;
+      next = now + std::chrono::milliseconds(interval);
       std::vector<cv::Mat> outImages(parameters_.nCameraSystem.numCameras());
       for (size_t i = 0; i < parameters_.nCameraSystem.numCameras(); ++i) {
         if(parameters_.nCameraSystem.cameraType(i).isUsed
@@ -1781,6 +1788,15 @@ void ThreadedSlam::stopThreading() {
       LOG(INFO) << "Optimising final sparse graph with remaining submap constraints";
       estimator_.optimiseFullGraph(parameters_.estimator.full_graph_iterations,
           posegraphOptimisationSummary_, parameters_.estimator.full_graph_num_threads, false);
+      const auto& summary = posegraphOptimisationSummary_;
+      if (summary.message.rfind("Root BA ", 0) == 0) {
+        LOG(INFO) << "Final submap graph: " << summary.message
+                  << " termination=" << ::ceres::TerminationTypeToString(summary.termination_type)
+                  << " total_s=" << summary.total_time_in_seconds;
+      } else {
+        LOG(INFO) << "Final submap graph: " << summary.BriefReport()
+                  << " total_s=" << summary.total_time_in_seconds;
+      }
       hasAlignmentUpdates_ = false;
     }
     // import pose graph optimisation

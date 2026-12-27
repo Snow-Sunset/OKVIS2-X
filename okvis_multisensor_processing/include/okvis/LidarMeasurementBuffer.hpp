@@ -16,7 +16,7 @@
 
 namespace okvis {
 /// Ordered LiDAR input FIFO. RAM scan input keeps one consumer-owned active
-/// scan and one waiting scan; a new scan replaces only the waiting scan. An
+/// scan and a bounded waiting FIFO. Overflow replaces its oldest scan. An
 /// optional lossless append-only disk spool uses a bounded read cache. In
 /// spool mode all accepted rays remain on disk, including an unposed final
 /// tail. The spool is an internal session file, not a raw-scan export format.
@@ -53,10 +53,13 @@ class LidarMeasurementBuffer {
     maxPoints_ = maxPoints;
   }
   /// Configure latest-scan RAM input; capacity is in scans, never in points.
-  void configureMemory() {
+  void configureMemory(size_t waitingScans = 1) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!memory_.empty() || diskWritten_ || !filename_.empty() || memoryOnly_)
       throw std::invalid_argument("Invalid RAM-only LiDAR buffer configuration");
+    if (!waitingScans || waitingScans > 64)
+      throw std::invalid_argument("LiDAR waiting queue must contain 1..64 scans");
+    waitingLimit_ = waitingScans;
     memoryOnly_ = true;
   }
   /// Legacy pointwise dataset input has no scan boundary. Preserve that stream
@@ -100,9 +103,16 @@ class LidarMeasurementBuffer {
         result.stopped = true;
         return result;
       }
-      result.dropped = pending_.size();
-      result.droppedScans = pending_.empty() ? 0 : 1;
-      pending_.swap(replacement);
+      Storage expired;
+      if (pending_.size() == waitingLimit_) {
+        expired.swap(pending_.front());
+        pending_.pop_front();
+        result.dropped = expired.size();
+        result.droppedScans = 1;
+        waitingPoints_ -= expired.size();
+      }
+      pending_.emplace_back(std::move(replacement));
+      waitingPoints_ += values.size();
       result.stored = values.size();
       storedPoints_ += result.stored;
       droppedPoints_ += result.dropped;
@@ -137,7 +147,7 @@ class LidarMeasurementBuffer {
     values->clear();
     if (!maxCount) return 0;
     std::lock_guard<std::mutex> lock(mutex_);
-    const size_t available = memory_.size() + pending_.size() + size_t(diskWritten_ - diskRead_);
+    const size_t available = memory_.size() + waitingPoints_ + size_t(diskWritten_ - diskRead_);
     values->reserve(std::min<size_t>(std::min(maxCount, available), 32768));
     while (values->size() < maxCount) {
       fill();
@@ -208,28 +218,28 @@ class LidarMeasurementBuffer {
   }
   size_t Size() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return memory_.size() + pending_.size() + size_t(diskWritten_ - diskRead_);
+    return memory_.size() + waitingPoints_ + size_t(diskWritten_ - diskRead_);
   }
   bool Empty() const { return Size() == 0; }
   size_t residentPoints() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return memory_.size() + pending_.size();
+    return memory_.size() + waitingPoints_;
   }
   Statistics statistics() const {
     std::lock_guard<std::mutex> lock(mutex_);
     Statistics result;
-    result.queued = memory_.size() + pending_.size() + size_t(diskWritten_ - diskRead_);
-    result.resident = memory_.size() + pending_.size();
+    result.queued = memory_.size() + waitingPoints_ + size_t(diskWritten_ - diskRead_);
+    result.resident = memory_.size() + waitingPoints_;
     result.stored = storedPoints_;
     result.dropped = droppedPoints_;
     result.consumed = consumedPoints_;
     result.droppedScans = droppedScans_;
-    result.pendingScans = pending_.empty() ? 0 : 1;
+    result.pendingScans = pending_.size();
     result.hasFront = !memory_.empty() || !pending_.empty();
     if (!memory_.empty()) result.oldest = memory_.front().timeStamp;
-    else if (!pending_.empty()) result.oldest = pending_.front().timeStamp;
+    else if (!pending_.empty()) result.oldest = pending_.front().front().timeStamp;
     if (!memory_.empty()) result.frontScanEnd = memory_.back().timeStamp;
-    else if (!pending_.empty()) result.frontScanEnd = pending_.back().timeStamp;
+    else if (!pending_.empty()) result.frontScanEnd = pending_.front().back().timeStamp;
     result.newest = newestAcceptedTimestamp_;
     return result;
   }
@@ -296,7 +306,9 @@ class LidarMeasurementBuffer {
   void fill() {
     if (memoryOnly_) {
       if (memory_.empty() && !pending_.empty()) {
-        memory_.swap(pending_); // O(1): promotion does not copy a point cloud.
+        memory_.swap(pending_.front());
+        waitingPoints_ -= memory_.size();
+        pending_.pop_front(); // O(1): promotion does not copy a point cloud.
       }
       return;
     }
@@ -340,7 +352,9 @@ class LidarMeasurementBuffer {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   Storage memory_;
-  Storage pending_; ///< Replaceable waiting scan; memory_ is consumer-owned.
+  std::deque<Storage> pending_;
+  size_t waitingLimit_ = 1;
+  size_t waitingPoints_ = 0;
   std::string filename_;
   size_t maxPoints_ = 32768; ///< Internal disk read-cache size only.
   uint64_t diskRead_ = 0, diskWritten_ = 0;

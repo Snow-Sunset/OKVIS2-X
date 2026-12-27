@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <iosfwd>
 #include <string_view>
 #include <vector>
@@ -65,7 +66,9 @@ class FrameTimings {
 
     void stop() {
       if (timings_) {
-        timings_->record(name_, milliseconds(Clock::now() - start_));
+        const double cpu = threadMilliseconds();
+        timings_->samples_.push_back({name_, milliseconds(Clock::now() - start_),
+            startCpu_ < 0 || cpu < startCpu_ ? -1. : cpu - startCpu_});
         timings_ = nullptr;
       }
     }
@@ -73,11 +76,23 @@ class FrameTimings {
    private:
     friend class FrameTimings;
     Stage(FrameTimings* timings, const char* name)
-        : timings_(timings), name_(name), start_(timings ? Clock::now() : TimePoint{}) {}
+        : timings_(timings), name_(name), start_(timings ? Clock::now() : TimePoint{}),
+          startCpu_(timings ? threadMilliseconds() : -1.) {}
+
+    // Only charge the calling thread. Waiting for the GPU consumes wall time.
+    static double threadMilliseconds() {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+      timespec t{};
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return double(t.tv_sec) * 1000. + double(t.tv_nsec) * 1.e-6;
+#endif
+      return -1.;
+    }
 
     FrameTimings* timings_;
     const char* name_;
     TimePoint start_;
+    double startCpu_;
   };
 
   /// The stage name must remain valid through logging (normally a string literal).
@@ -91,6 +106,7 @@ class FrameTimings {
   struct Sample {
     const char* name;
     double ms;
+    double cpuMs = -1.;
   };
 
   bool enabled_;

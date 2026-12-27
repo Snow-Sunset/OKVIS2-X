@@ -203,7 +203,12 @@ class ThreadedSlam : public ViInterface {
   /// Stop sensor input before using this to begin final mapping drainage.
   void flushPendingUpdates();
 
-  /// \brief Trigger display (needed because OSX won't allow threaded display).
+  /// Enable diagnostic image production. A zero frame rate removes the throttle.
+  void setMatchDisplay(bool enabled, int maxFps) {
+    displayIntervalMs_.store(enabled ? (maxFps > 0 ? 1000 / maxFps : 0) : -1);
+  }
+
+  /// Trigger display (needed because OSX won't allow threaded display).
   void display(std::map<std::string, cv::Mat> & images) override final;
 
   /// \brief Set the final trajectory CSV file.
@@ -265,6 +270,7 @@ class ThreadedSlam : public ViInterface {
  /// \}
 
 private:
+  std::atomic<int> displayIntervalMs_{0};
   bool processBackendFrame();
   bool processTrackingFrame();
   bool independentTracking() const;

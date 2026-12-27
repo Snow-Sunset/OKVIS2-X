@@ -68,6 +68,9 @@ void Publisher::setupNode(std::shared_ptr<rclcpp::Node> node)
   pubFrontendOdometry_ =    threadedOdometryPublisher_->registerPublisher<nav_msgs::msg::Odometry>("okvis_frontend_odometry");
   pubFrontendPath_ =        threadedPublisher_->registerPublisher<nav_msgs::msg::Path>("okvis_frontend_path");
   pubTransform_ =           threadedPublisher_->registerPublisher<geometry_msgs::msg::TransformStamped>("okvis_transform");
+  if (node_->declare_parameter<bool>("publish_body_tf", false)) {
+    bodyTf_ = std::make_unique<tf2_ros::TransformBroadcaster>(node_);
+  }
   pubMesh_ =                threadedPublisher_->registerPublisher<visualization_msgs::msg::Marker>("okvis_mesh");
   pubSubmapMesh_ =          threadedPublisher_->registerPublisher<visualization_msgs::msg::MarkerArray>("okvis_submap_mesh");
   pubPointsMatched_ =       threadedPublisher_->registerPublisher<sensor_msgs::msg::PointCloud2>("okvis_points_matched");
@@ -306,6 +309,9 @@ void Publisher::publishEstimatorUpdate(
   poseMsg->transform.translation.z = r[2];
 
   // publish current pose
+  if (bodyTf_ && rclcpp::ok(node_->get_node_base_interface()->get_context())) {
+    bodyTf_->sendTransform(*poseMsg);
+  }
   pubTransform_.publish(poseMsg);
 
   // also do the mesh

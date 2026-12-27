@@ -150,7 +150,9 @@ inline size_t lidar2batch(const sensor_msgs::msg::PointCloud2& msg,
           ? double(detail::scalar<float>(p + f->offset, swapEndian))
           : detail::scalar<double>(p + f->offset, swapEndian);
     }
-    if (!ray.allFinite()) { ++invalid; return; }
+    // Empty Ouster returns can have synthetic time offsets (seconds beyond
+    // scan end). They must never advance the monotonic scan watermark.
+    if (!ray.allFinite() || (ouster && ray.isZero(0.))) { ++invalid; return; }
     if (ray.norm() > maximumRange) {
       if (rangeFilteredPoints) ++*rangeFilteredPoints;
       return;

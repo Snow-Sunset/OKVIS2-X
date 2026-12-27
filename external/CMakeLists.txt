@@ -26,23 +26,32 @@ endif()
 
 if(NOT USE_SYSTEM_CERES)
   find_package(Git REQUIRED)
-  set(ceres_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/ceres-solver/skip-fixed-residual-evaluation.patch")
   set(ceres_source "${CMAKE_CURRENT_SOURCE_DIR}/ceres-solver")
-  execute_process(
-    COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${ceres_patch}"
-    WORKING_DIRECTORY "${ceres_source}"
-    RESULT_VARIABLE ceres_patch_applied
-    OUTPUT_QUIET ERROR_QUIET)
-  if(NOT ceres_patch_applied EQUAL 0)
+  foreach(patch_name skip-fixed-residual-evaluation landmark-qr)
+    set(ceres_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/ceres-solver/${patch_name}.patch")
+    # Recheck the patches on incremental builds after a submodule checkout.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ceres_patch}")
+    file(STRINGS "${ceres_patch}" patched_files REGEX "^[+][+][+] b/")
+    foreach(header IN LISTS patched_files)
+      string(SUBSTRING "${header}" 6 -1 relative_path)
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ceres_source}/${relative_path}")
+    endforeach()
     execute_process(
-      COMMAND "${GIT_EXECUTABLE}" apply "${ceres_patch}"
+      COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${ceres_patch}"
       WORKING_DIRECTORY "${ceres_source}"
-      RESULT_VARIABLE ceres_patch_result
-      ERROR_VARIABLE ceres_patch_error)
-    if(NOT ceres_patch_result EQUAL 0)
-      message(FATAL_ERROR "Could not apply the bundled Ceres patch: ${ceres_patch_error}")
+      RESULT_VARIABLE ceres_patch_applied
+      OUTPUT_QUIET ERROR_QUIET)
+    if(NOT ceres_patch_applied EQUAL 0)
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" apply "${ceres_patch}"
+        WORKING_DIRECTORY "${ceres_source}"
+        RESULT_VARIABLE ceres_patch_result
+        ERROR_VARIABLE ceres_patch_error)
+      if(NOT ceres_patch_result EQUAL 0)
+        message(FATAL_ERROR "Could not apply the bundled Ceres patch: ${ceres_patch_error}")
+      endif()
     endif()
-  endif()
+  endforeach()
   if(OPENMP_FOUND)
     set(CERES_THREADING_MODEL OPENMP)
   else()

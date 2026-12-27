@@ -72,6 +72,10 @@ add_library(${LIB_NAME}
   src/ViGraph.cpp
   src/ViGraphEstimator.cpp
   src/ViSlamBackend.cpp
+  src/root/Kernels.cpp
+  src/root/Marginalization.cpp
+  src/root/Solver.cpp
+  src/root/Reduced.cpp
   src/Component.cpp
 )
 target_include_directories(${LIB_NAME}
@@ -99,7 +103,20 @@ target_link_libraries(${LIB_NAME}
     SRL::Projection
   PRIVATE
     ${GLOG_LIBRARIES}
+    ${LAPACK_LIBRARIES}
 )
+if(OpenMP_CXX_FOUND)
+  set_property(SOURCE src/root/Kernels.cpp APPEND PROPERTY COMPILE_OPTIONS "${OpenMP_CXX_FLAGS}")
+  target_link_libraries(${LIB_NAME} PRIVATE ${OpenMP_CXX_LIBRARIES})
+endif()
+if(USE_ROOT_CUDA)
+  add_library(okvis_root_cuda OBJECT src/root/Kernels.cu)
+  set_target_properties(okvis_root_cuda PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+  target_compile_definitions(okvis_root_cuda PRIVATE OKVIS_ROOT_CUDA)
+  target_sources(${LIB_NAME} PRIVATE $<TARGET_OBJECTS:okvis_root_cuda>)
+  target_compile_definitions(${LIB_NAME} PRIVATE OKVIS_ROOT_CUDA)
+  target_link_libraries(${LIB_NAME} PRIVATE CUDA::cudart)
+endif()
 target_compile_features(${LIB_NAME} PUBLIC cxx_std_${OKVIS_CXX_STANDARD})
 target_compile_options(${LIB_NAME}
   PUBLIC
@@ -122,6 +139,16 @@ install(TARGETS ${LIB_NAME} EXPORT okvisTargets
 install(DIRECTORY include/okvis DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
 
 if(BUILD_TESTS OR BUILD_POINT_TO_PLANE_TESTS)
+  add_executable(okvis_root_ba_test test/TestRootBa.cpp)
+  target_link_libraries(okvis_root_ba_test PRIVATE okvis::Ceres)
+  if(USE_ROOT_CUDA)
+    target_compile_definitions(okvis_root_ba_test PRIVATE OKVIS_ROOT_CUDA)
+    target_link_libraries(okvis_root_ba_test PRIVATE CUDA::cudart)
+  endif()
+  add_test(NAME okvis_root_ba COMMAND okvis_root_ba_test)
+  add_executable(okvis_landmark_qr_test test/TestLandmarkQr.cpp)
+  target_link_libraries(okvis_landmark_qr_test PRIVATE okvis::Ceres)
+  add_test(NAME okvis_landmark_qr COMMAND okvis_landmark_qr_test)
   add_executable(okvis_monocular_vi_test test/TestMonocularViRefinement.cpp)
   target_link_libraries(okvis_monocular_vi_test PRIVATE okvis::Ceres)
   add_test(NAME okvis_monocular_vi COMMAND okvis_monocular_vi_test)

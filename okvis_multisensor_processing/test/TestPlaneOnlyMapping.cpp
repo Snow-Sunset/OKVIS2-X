@@ -84,6 +84,8 @@ void run(bool mapToMap) {
     }
     return true;
   });
+  // The plane-only fast path releases rays unless an integration consumer needs them.
+  mapping.setIntegrationPublishCallback([](const auto&) {});
   auto first = packet(10);
   first.vecRayMeasurements.emplace_back(Eigen::Isometry3f::Identity(),
       Eigen::Vector3f::Constant(std::numeric_limits<float>::quiet_NaN()));

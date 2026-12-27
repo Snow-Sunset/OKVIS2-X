@@ -15,6 +15,7 @@ constexpr char kPrefix[] = "[FrameTiming] ";
 std::ostream& operator<<(std::ostream& out, const FrameTimings& timings) {
   for (const auto& sample : timings.samples_) {
     out << ' ' << sample.name << "_ms=" << sample.ms;
+    if (sample.cpuMs >= 0.) out << ' ' << sample.name << "_cpu_ms=" << sample.cpuMs;
   }
   return out;
 }

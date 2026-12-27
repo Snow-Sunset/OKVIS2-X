@@ -16,7 +16,11 @@
  * @author Stefan Leutenegger
  */
 
+#include "root/Solver.hpp"
 #include <okvis/ceres/PointToPlaneError.hpp>
+#include <unordered_set>
+#include <cstdlib>
+#include <string_view>
 #include <okvis/ViGraph.hpp>
 #include <okvis/assert_macros.hpp>
 #include <okvis/timing/Timer.hpp>
@@ -1649,36 +1653,45 @@ void ViGraph::archiveTwoPoseObservations(StateId stateId)
   }
 }
 
-void ViGraph::removeSubmapAlignmentConstraints(StateId stateId)
+void ViGraph::removeSubmapAlignmentConstraints(StateId stateId, bool fixedPairsOnly)
 {
-  auto state = states_.find(stateId);
+  const auto state = states_.find(stateId);
   if (state == states_.end()) return;
-  // Copy links to keep error terms alive until Ceres no longer references them.
-  auto factors = state->second.submapReferenceLinks;
-  factors.insert(factors.end(), state->second.submapLinks.begin(), state->second.submapLinks.end());
-  if (factors.empty()) return;
-  std::set<::ceres::ResidualBlockId> removed;
-  for (const auto& factor : factors) {
-    const auto rid = factor.residualBlockId;
-    const auto first = states_.find(factor.state0), second = states_.find(factor.state1);
-    // Removing either pose implicitly removes the residual in Ceres. Avoid passing an already
-    // removed handle, without scanning the entire historical graph for every IMU-frame eviction.
-    const bool live = first != states_.end() && second != states_.end() &&
-        problem_->HasParameterBlock(first->second.pose->parameters()) &&
-        problem_->HasParameterBlock(second->second.pose->parameters());
-    if (live && removed.insert(rid).second) problem_->RemoveResidualBlock(rid);
-    for (const StateId endpoint : {factor.state0, factor.state1}) {
-      const auto other = states_.find(endpoint);
-      if (other == states_.end()) continue;
-      auto& value = other->second;
-      const auto eraseFactor = [rid](auto& links) {
-        links.erase(std::remove_if(links.begin(), links.end(),
-            [rid](const auto& link) { return link.residualBlockId == rid; }), links.end());
-      };
-      eraseFactor(value.submapReferenceLinks);
-      eraseFactor(value.submapLinks);
-      value.mapResIds.erase(std::remove(value.mapResIds.begin(), value.mapResIds.end(), rid), value.mapResIds.end());
+  // Delete Ceres blocks before releasing their cost functions. Compact each
+  // endpoint once, even when it is shared by thousands of plane factors.
+  std::unordered_set<::ceres::ResidualBlockId> removed;
+  std::set<StateId> endpoints;
+  const auto remove = [&](const auto& factors) {
+    for (const auto& factor : factors) {
+      const auto a = states_.find(factor.state0), b = states_.find(factor.state1);
+      if (fixedPairsOnly && (a == states_.end() || b == states_.end() ||
+          !a->second.pose->fixed() || !b->second.pose->fixed())) continue;
+      const auto rid = factor.residualBlockId;
+      if (!removed.insert(rid).second) continue;
+      if (a != states_.end() && b != states_.end() &&
+          problem_->HasParameterBlock(a->second.pose->parameters()) &&
+          problem_->HasParameterBlock(b->second.pose->parameters())) problem_->RemoveResidualBlock(rid);
+      endpoints.insert(factor.state0);
+      endpoints.insert(factor.state1);
     }
+  };
+  remove(state->second.submapReferenceLinks);
+  remove(state->second.submapLinks);
+  for (const auto id : endpoints) {
+    const auto other = states_.find(id);
+    if (other == states_.end()) continue;
+    auto& value = other->second;
+    const auto compact = [&](auto& links) {
+      links.erase(std::remove_if(links.begin(), links.end(), [&](const auto& link) {
+        return removed.count(link.residualBlockId) != 0;
+      }), links.end());
+    };
+    compact(value.submapReferenceLinks);
+    compact(value.submapLinks);
+    auto& ids = value.mapResIds;
+    ids.erase(std::remove_if(ids.begin(), ids.end(), [&](auto id) {
+      return removed.count(id) != 0;
+    }), ids.end());
   }
 }
 
@@ -1709,6 +1722,14 @@ bool ViGraph::addSubmapAlignmentConstraints(const SupereightMapType* submap_ptr,
   State & state_B = states_.at(StateId(frame_B_id));
   const auto T_AB = state_A.pose->estimate().inverse() * state_B.pose->estimate();
   size_t matchedPlanes = 0;
+  // Scan points share a deskew trajectory and plane estimates. Optionally
+  // limit their aggregate information, leaving association gates unchanged.
+  static const bool groupWeight = [] {
+    const char* value = std::getenv("OKVIS_LIDAR_GROUP_WEIGHT");
+    return value && std::string_view(value) == "1";
+  }();
+  const double sigmaScale = pointToPlane && groupWeight
+      ? std::sqrt(std::max(1., double(pointCloud.size()) / 4.)) : 1.;
 
   size_t non_zero_occupancy = 0;
   size_t non_zero_gradient = 0;
@@ -1737,7 +1758,7 @@ bool ViGraph::addSubmapAlignmentConstraints(const SupereightMapType* submap_ptr,
       const Eigen::Vector3d pointA = T_AB.C() * pt.cast<double>() + T_AB.r();
       if (!planeMap->match(pointA, sigma_i, plane, residualSigma)) continue;
       newSubmapAlignmentFactor.errorTerm.reset(new okvis::ceres::PointToPlaneError(
-          pt.cast<double>(), plane.center, plane.normal, residualSigma));
+          pt.cast<double>(), plane.center, plane.normal, residualSigma * sigmaScale));
       ++matchedPlanes;
     } else {
       newSubmapAlignmentFactor.errorTerm.reset(new okvis::ceres::SubmapIcpError(*submap_ptr, pt.cast<double>(), sigma_i));
@@ -1792,6 +1813,10 @@ bool ViGraph::addSubmapAlignmentConstraints(const SupereightMapType* submap_ptr,
       if(fieldVal > maxFieldVal) maxFieldVal = fieldVal;
       if(gradNorm > maxGradNorm) maxGradNorm = gradNorm;
     }
+  }
+  if (pointToPlane && groupWeight) {
+    LOG_EVERY_N(INFO, 200) << "Grouped plane constraints " << matchedPlanes << "/"
+                           << pointCloud.size() << " sigma scale=" << sigmaScale;
   }
   if (pointToPlane && debugLidarResiduals_) {
     LOG(INFO) << "Point-to-plane " << frame_A_id << " -> " << frame_B_id
@@ -2102,7 +2127,7 @@ void ViGraph::updateLandmarks()
   }
 }
 
-void ViGraph::optimise(int maxIterations, int numThreads, bool verbose)
+void ViGraph::optimise(int maxIterations, int numThreads, bool verbose, bool global)
 {
   // assemble options
   options_.num_threads = std::max(1, int(numThreads));
@@ -2133,12 +2158,18 @@ void ViGraph::optimise(int maxIterations, int numThreads, bool verbose)
 //  else
 //      std::cout << "Covariance computation failed" << std::endl;
 
-  // call solver
-  ::ceres::Solve(options_, problem_.get(), &summary_);
-
-  // summary output
-  if (verbose) {
-    LOG(INFO) << summary_.FullReport();
+  usedRootSolver_ = false;
+  // A pose-only update has no independent point blocks.
+  if ((global || options_.linear_solver_type != ::ceres::DENSE_QR) && root::Solver::enabled(global)) {
+    if (!rootSolver_) rootSolver_ = std::make_shared<root::Solver>();
+    usedRootSolver_ = rootSolver_->solve(*problem_, options_, global, summary_);
+    if (!usedRootSolver_) {
+      LOG(WARNING) << "Root BA fallback to Ceres: " << summary_.message;
+    }
+  }
+  if (!usedRootSolver_) {
+    ::ceres::Solve(options_, problem_.get(), &summary_);
+    if (verbose) LOG(INFO) << summary_.FullReport();
   }
 }
 

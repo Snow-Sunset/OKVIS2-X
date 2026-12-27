@@ -77,6 +77,12 @@ void run() {
     okvis::pointcloud_ros::lidar2batch(msg, points, Reference::Header);
     for (const auto& point : points)
       check(point.timeStamp.toNSec() == 10990000000ull, "Header compatibility mode used offsets");
+    auto partial = msg;
+    for (int k = 0; k < 3; ++k) write(partial, 0, 1, 4*k, 0.f);
+    write(partial, 0, 1, 16, uint32_t(2734071066));
+    check(okvis::pointcloud_ros::lidar2batch(partial, points) == 1 && points.size() == 5 &&
+          points.back().timeStamp.toNSec() == 11020000000ull,
+          "Empty Ouster return corrupted scan watermark");
     write(msg, 0, 1, 0, std::numeric_limits<float>::quiet_NaN());
     check(okvis::pointcloud_ros::lidar2batch(msg, points) == 1 && points.size() == 5,
           "Invalid point was not counted and removed");

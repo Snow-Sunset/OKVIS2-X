@@ -135,12 +135,19 @@ void Subscriber::setNodeHandle(std::shared_ptr<rclcpp::Node> node,
         && lidarPointTimeReference_ != "header")
       throw std::invalid_argument("lidar_ouster_time_reference must be scan_start, scan_end or header");
     auto lidarQos = rclcpp::SensorDataQoS();
-    lidarQos.keep_last(1);
+    // Bag playback can publish reliable data. Live Ouster drivers often offer
+    // best effort only, so retain their compatible QoS by default.
+    if (!node_->has_parameter("lidar_reliable_replay"))
+      node_->declare_parameter<bool>("lidar_reliable_replay", false);
+    const bool reliable = node_->get_parameter("lidar_reliable_replay").as_bool();
+    if (reliable) lidarQos.reliable().keep_last(8);
+    else lidarQos.keep_last(1);
     subLiDAR_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
       "/okvis/lidar", lidarQos,
       std::bind(&Subscriber::lidarCallback, this, std::placeholders::_1));
     lidarWorker_ = std::thread(&Subscriber::lidarWorkerLoop, this);
-    LOG(INFO) << "LiDAR asynchronous batch input: DDS depth 1, one latest waiting scan; "
+    LOG(INFO) << "LiDAR asynchronous batch input: DDS depth " << (reliable ? 8 : 1)
+              << ", one latest waiting scan; "
               << "active scan is retained; Ouster UINT32 t in ns, header reference "
               << lidarPointTimeReference_;
   }
@@ -163,7 +170,12 @@ void Subscriber::shutdown() {
     lidarWorkerStop_ = true;
   }
   lidarScanCv_.notify_all();
-  if (lidarWorker_.joinable()) lidarWorker_.join();
+  if (lidarWorker_.joinable()) {
+    lidarWorker_.join();
+    LOG(INFO) << "LiDAR callback final: received " << lidarScansReceived_.load()
+              << ", processed " << lidarScansProcessed_.load()
+              << ", dropped scans " << lidarScansDropped_.load();
+  }
 }
 
 void Subscriber::imageCallback(const sensor_msgs::msg::Image::ConstSharedPtr& msg,
@@ -185,8 +197,8 @@ void Subscriber::imageCallback(const sensor_msgs::msg::Image::ConstSharedPtr& ms
     RCLCPP_ERROR(node_->get_logger(), "cv_bridge exception: %s", e.what());
     return;
   }
-  cv::Mat filtered;
-  filtered = raw.clone();
+  // toCvCopy owns the converted pixels. cv::Mat keeps them alive in the queue.
+  cv::Mat filtered = raw;
 
   // adapt timestamp
   okvis::Time t(msg->header.stamp.sec, msg->header.stamp.nanosec);

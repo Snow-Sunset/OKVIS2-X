@@ -30,6 +30,7 @@ option (USE_MOGE "Enable MoGe-2 monocular depth inference with ONNX Runtime" OFF
 option (USE_MOGE_TRT "Enable MoGe-2 monocular depth inference with TensorRT" OFF)
 option (USE_LIDAR_CUDA
         "Build CUDA preprocessing for LiDAR submaps" ${USE_HFNET})
+option (USE_ROOT_CUDA "Build CUDA kernels for square-root BA" ${USE_HFNET})
 option (DO_TIMING
         "Enable timing" ON)
 option (BUILD_SHARED_LIBS
@@ -74,10 +75,10 @@ if(USE_NN AND USE_GPU)
   endif()
 endif()
 
-if(USE_HFNET OR USE_LIDAR_CUDA)
+if(USE_HFNET OR USE_LIDAR_CUDA OR USE_ROOT_CUDA)
   enable_language(CUDA)
 endif()
-if(USE_LIDAR_CUDA)
+if(USE_LIDAR_CUDA OR USE_ROOT_CUDA)
   find_package(CUDAToolkit REQUIRED)
 endif()
 
@@ -674,6 +675,11 @@ if(BUILD_ROS2)
     ${Boost_LIBRARIES} 
     ${PCL_LIBRARIES}
   )
+  find_library(OKVIS_OPENBLAS_LIBRARY NAMES openblas)
+  if(OKVIS_OPENBLAS_LIBRARY)
+    target_compile_definitions(okvis2x_node_subscriber PRIVATE OKVIS_HAS_OPENBLAS)
+    target_link_libraries(okvis2x_node_subscriber ${OKVIS_OPENBLAS_LIBRARY})
+  endif()
   install(TARGETS okvis2x_node_subscriber DESTINATION lib/${PROJECT_NAME})
   # Realsense
   if(HAVE_LIBREALSENSE)

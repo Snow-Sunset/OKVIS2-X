@@ -324,6 +324,15 @@ void testFactorLifetime() {
   check(lifetime.expired() && graph.linksEmpty(), "Eliminated laser factor retained at surviving anchor");
   graph.addSubmapAlignmentConstraints(nullptr, 1, 3, points, {.05f}, true, "Cauchy", plane);
   lifetime = graph.firstFactor();
+  graph.freezePosesUntil(okvis::StateId(1));
+  graph.removeSubmapAlignmentConstraints(okvis::StateId(1), true);
+  check(!lifetime.expired(), "Removed a live factor at a fixed anchor");
+  graph.freezePosesUntil(okvis::StateId(3));
+  graph.removeSubmapAlignmentConstraints(okvis::StateId(3), true);
+  check(lifetime.expired() && graph.linksEmpty(), "Fixed pair retained in real-time graph");
+  graph.unfreezePosesFrom(okvis::StateId(1));
+  graph.addSubmapAlignmentConstraints(nullptr, 1, 3, points, {.05f}, true, "Cauchy", plane);
+  lifetime = graph.firstFactor();
   graph.freezePosesUntil(okvis::StateId(3), true);
   check(lifetime.expired() && graph.linksEmpty(), "Frozen/removed pose retains laser factor ownership");
 }

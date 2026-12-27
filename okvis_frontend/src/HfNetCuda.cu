@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "HfNetCuda.hpp"
+#include "VioCuda.hpp"
 
 #include <cub/device/device_segmented_sort.cuh>
 #include <cuda_runtime.h>
@@ -203,6 +204,10 @@ __global__ void gatherDescriptors(Maps maps, const unsigned* selected, const int
   const float* channel = maps.descriptors + channelOffset;
   float value = weights[0] * channel[offsets[0] * stride];
   for (int i = 1; i < 4; ++i) value += weights[i] * channel[offsets[i] * stride];
+  if (maps.hostNormalization) {
+    output[blockIdx.x * kDescriptorSize + d] = value;
+    return;
+  }
   squared[d] = value * value;
   for (int half = kDescriptorSize / 2; half > 0; half /= 2) {
     __syncthreads();
@@ -215,8 +220,7 @@ __global__ void gatherDescriptors(Maps maps, const unsigned* selected, const int
 
 // Complete any queued copies before a caller reuses TensorRT's buffers after a failed operation.
 bool finish(cudaStream_t stream, bool submitted) {
-  const cudaError_t result = cudaStreamSynchronize(stream);
-  return submitted && result == cudaSuccess;
+  return vio_cuda::wait(stream) && submitted;
 }
 
 }  // namespace

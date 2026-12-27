@@ -282,7 +282,7 @@ bool ThreadedSlam::processTrackingFrame() {
     frontendStateCallback_(result.state, result.tracking, result.feedbackVersion);
   }
 
-  if (parameters_.output.display_matches) {
+  if (parameters_.output.display_matches && displayIntervalMs_.load() >= 0) {
     auto timing = timings.measure("prepare_visualisation");
     auto data = std::make_shared<ViVisualizer::VisualizationData>();
     data->currentFrames = frame; // This frontend-owned frame is immutable after track().

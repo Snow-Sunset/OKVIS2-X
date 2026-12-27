@@ -102,6 +102,8 @@ struct SubMapConfig{
     /// default keeps only the local RAM voxel map and evicts old cells.
     bool pointCloudPersistentChunks = false;
     double pointCloudWindowHalfExtent = 50.0; ///< world-frame local map radius [m]
+    size_t lidarWaitingScans = 1;
+    bool lidarVisualKeyframes = false;
     size_t mappingQueueMaxFrames = 4;
     size_t stateQueueMaxUpdates = 32;
 
@@ -191,6 +193,8 @@ struct SubMapConfig{
       se::yaml::subnode_as_size_t(node, "max_submaps", maxSubmaps);
       se::yaml::subnode_as_size_t(node, "plane_active_max_cells", planeActiveMaxCells);
       if (!node["plane_window_half_extent"].empty()) node["plane_window_half_extent"] >> planeWindowHalfExtent;
+      se::yaml::subnode_as_size_t(node, "lidar_waiting_scans", lidarWaitingScans);
+      se::yaml::subnode_as_bool(node, "lidar_visual_keyframes", lidarVisualKeyframes);
       se::yaml::subnode_as_size_t(node, "lidar_max_plane_candidates", lidarMaxPlaneCandidates);
       se::yaml::subnode_as_bool(node, "lidar_spool_enabled", lidarSpoolEnabled);
       se::yaml::subnode_as_bool(node, "pointcloud_persistent_chunks", pointCloudPersistentChunks);

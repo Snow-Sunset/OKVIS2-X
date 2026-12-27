@@ -101,7 +101,7 @@ namespace okvis {
       lidarMeasurements_.configure(
           (std::filesystem::path(memoryArchiveDirectory_) / "lidar-spool.bin").string());
     } else {
-      lidarMeasurements_.configureMemory();
+      lidarMeasurements_.configureMemory(submapConfig_.lidarWaitingScans);
     }
     LOG(INFO) << "LiDAR mapping storage: "
               << (memoryArchiveDirectory_.empty() ? "RAM only" : memoryArchiveDirectory_)
@@ -114,7 +114,7 @@ namespace okvis {
               << ", local window half extent " << submapConfig_.pointCloudWindowHalfExtent << " m"
               << "; LiDAR input "
               << (submapConfig_.lidarSpoolEnabled ? "lossless disk spool (32768-point read cache)"
-                                                : "one active scan plus one latest waiting scan")
+                                                : "one active scan plus waiting scans: " + std::to_string(submapConfig_.lidarWaitingScans))
               << "; mapping packet cap " << submapConfig_.mappingQueueMaxFrames
               << ", state update cap " << submapConfig_.stateQueueMaxUpdates
               << ", plane candidate cap " << submapConfig_.lidarMaxPlaneCandidates

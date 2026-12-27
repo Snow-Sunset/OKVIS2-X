@@ -16,6 +16,7 @@
  * @author Stefan Leutenegger
  */
 
+#include "root/Marginalization.hpp"
 #include <okvis/PseudoInverse.hpp>
 #include <okvis/ceres/TwoPoseExtrinsicsGraphError.hpp>
 #include <okvis/ceres/ReprojectionError.hpp>
@@ -91,32 +92,31 @@ bool TwoPoseExtrinsicsGraphError::compute() {
   b0_.resize(6 + extrinsicsSize_);
   b0_.setZero();
 
-  // temporarily allocate sparse and sparse-dense part
-  Eigen::Matrix<double, Eigen::Dynamic, 3> H01(6 + extrinsicsSize_, 3);
-  H01.setZero();
-  Eigen::Matrix3d H11;
-  H11.setZero();
-  Eigen::Vector3d b1;
-  b1.setZero();
-
-  // go through all the error terms and construct GN system
+  const bool squareRoot = root::useRootMarginalization();
+  root::Marginalization prior(H00_.rows());
   bool relPoseSet = false;
-  Eigen::MatrixXd mH(6 + extrinsicsSize_, 6 + extrinsicsSize_);
-  mH.setZero();
-  Eigen::VectorXd mb(6 + extrinsicsSize_);
-  mb.setZero();
+  // Reserve legacy Schur scratch once, only for the legacy path.
+  Eigen::MatrixXd mH, H00;
+  Eigen::MatrixX3d H01;
+  Eigen::VectorXd mb, b0;
+  Eigen::Matrix3d H11;
+  Eigen::Vector3d b1;
+  if (!squareRoot) {
+    const int n = H00_.rows();
+    mH.setZero(n,n);
+    mb.setZero(n);
+    H00.resize(n,n);
+    b0.resize(n);
+    H01.resize(n,3);
+  }
   for (auto &observations : observations_) {
-    Eigen::MatrixXd H00(6 + extrinsicsSize_, 6 + extrinsicsSize_);
-    H00.setZero();
-    Eigen::VectorXd b0(6 + extrinsicsSize_);
-    b0.setZero();
-    // temporarily allocate sparse and sparse-dense part
-    Eigen::MatrixX3d H01(6 + extrinsicsSize_, 3);
-    H01.setZero();
-    Eigen::Matrix3d H11;
-    H11.setZero();
-    Eigen::Vector3d b1;
-    b1.setZero();
+    if (!squareRoot) {
+      H00.setZero();
+      b0.setZero();
+      H01.setZero();
+      H11.setZero();
+      b1.setZero();
+    }
 
     // landmark processed:
     const uint64_t id1 = observations.first;
@@ -134,6 +134,7 @@ bool TwoPoseExtrinsicsGraphError::compute() {
     // keep track of minimal distance
     const double minDist = hp_S0[2] / hp_S0[3];
 
+    if (squareRoot) prior.begin(observations.second.size());
     // process all its observations
     for (auto &observation : observations.second) {
       const uint64_t id0 = observation.keypointIdentifier.frameId;
@@ -166,6 +167,7 @@ bool TwoPoseExtrinsicsGraphError::compute() {
       double *jacobians[3];
       double *minimalJacobians[3];
       if (isReference) {
+        minimalJacobian0.setZero();
         jacobians[0] = nullptr;
         minimalJacobians[0] = nullptr;
       } else {
@@ -260,29 +262,37 @@ bool TwoPoseExtrinsicsGraphError::compute() {
 
         const int start2 = int(info2.idx);
 
-        // construct GN system: add
-        if(!isReference) {
-          H00.topLeftCorner<6,6>() += minimalJacobian0.transpose()*minimalJacobian0;
-          b0.head<6>() -= minimalJacobian0.transpose()*residual;
-          H01.block<6,3>(0,0) += minimalJacobian0.transpose()*minimalJacobian1;
+        if (squareRoot) {
+          prior.add(minimalJacobian1, minimalJacobian0, residual, start2, &minimalJacobian2);
+        } else {
+          // construct GN system: add
+          if(!isReference) {
+            H00.topLeftCorner<6,6>() += minimalJacobian0.transpose()*minimalJacobian0;
+            b0.head<6>() -= minimalJacobian0.transpose()*residual;
+            H01.block<6,3>(0,0) += minimalJacobian0.transpose()*minimalJacobian1;
 
-          H00.block<6, 6>(0, start2) += minimalJacobian0.transpose() * minimalJacobian2;
-          H00.block<6, 6>(start2, 0) += minimalJacobian2.transpose() * minimalJacobian0;
+            H00.block<6, 6>(0, start2) += minimalJacobian0.transpose() * minimalJacobian2;
+            H00.block<6, 6>(start2, 0) += minimalJacobian2.transpose() * minimalJacobian0;
+          }
+
+          H01.block<6,3>(start2, 0) += minimalJacobian2.transpose()*minimalJacobian1;
+
+          H00.block<6,6>(start2, start2) += minimalJacobian2.transpose()*minimalJacobian2;
+          b0.segment<6>(start2) -= minimalJacobian2.transpose()*residual;
+
+          H11 += minimalJacobian1.transpose()*minimalJacobian1;
+          b1 -= minimalJacobian1.transpose()*residual;
         }
-
-        H01.block<6,3>(start2, 0) += minimalJacobian2.transpose()*minimalJacobian1;
-
-        H00.block<6,6>(start2, start2) += minimalJacobian2.transpose()*minimalJacobian2;
-        b0.segment<6>(start2) -= minimalJacobian2.transpose()*residual;
-
-        H11 += minimalJacobian1.transpose()*minimalJacobian1;
-        b1 -= minimalJacobian1.transpose()*residual;
       }
 
       // book-keeping: remove/mark internal
       observation.isMarginalised = true;
     }
 
+    if (squareRoot) {
+      prior.eliminate(minDist);
+      continue;
+    }
     // now marginalise out
     const Eigen::MatrixX3d W = H01;
     const Eigen::Matrix3d V = H11;
@@ -299,23 +309,32 @@ bool TwoPoseExtrinsicsGraphError::compute() {
       mb += M * (V_inv_sqrt.transpose() * b1);
     }
   }
-  H00_ -= mH;
-  b0_ -= mb;
+  if (squareRoot) {
+    prior.finish();
+    J_ = prior.J;
+    DeltaX_ = prior.delta;
+    // Only for the existing covariance and archive interfaces.
+    H00_.noalias() = J_.transpose() * J_;
+    b0_.noalias() = -H00_ * DeltaX_;
+  } else {
+    H00_ -= mH;
+    b0_ -= mb;
 
-  // Compute virtual error and relative Covariance
-  // this might be a singular system and we need a decomposition to supply a Jacobian to ceres;
-  // therefore we use eigendecomposition
-  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes(H00_);
-  const double tolerance = 1.0e-8 * double(H00_.cols()) * saes.eigenvalues().array().maxCoeff();
-  const Eigen::VectorXd D_sqrt = Eigen::VectorXd((saes.eigenvalues().array() > tolerance).select(
-                saes.eigenvalues().array().sqrt(), 0));
-  const Eigen::VectorXd D_inv_sqrt =
-      Eigen::VectorXd((saes.eigenvalues().array() > tolerance).select(
-                        saes.eigenvalues().array().inverse().sqrt(), 0));
+    // Compute virtual error and relative Covariance
+    // this might be a singular system and we need a decomposition to supply a Jacobian to ceres;
+    // therefore we use eigendecomposition
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes(H00_);
+    const double tolerance = 1.0e-8 * double(H00_.cols()) * saes.eigenvalues().array().maxCoeff();
+    const Eigen::VectorXd D_sqrt = Eigen::VectorXd((saes.eigenvalues().array() > tolerance).select(
+                  saes.eigenvalues().array().sqrt(), 0));
+    const Eigen::VectorXd D_inv_sqrt =
+        Eigen::VectorXd((saes.eigenvalues().array() > tolerance).select(
+                          saes.eigenvalues().array().inverse().sqrt(), 0));
 
-  J_ = D_sqrt.asDiagonal() * saes.eigenvectors().transpose();
-  const Eigen::MatrixXd M = saes.eigenvectors() * D_inv_sqrt.asDiagonal();
-  DeltaX_ = -M * (M.transpose() * b0_);
+    J_ = D_sqrt.asDiagonal() * saes.eigenvectors().transpose();
+    const Eigen::MatrixXd M = saes.eigenvectors() * D_inv_sqrt.asDiagonal();
+    DeltaX_ = -M * (M.transpose() * b0_);
+  }
 
   // book-keeping: sizes
   sparseSize_ = 0;
